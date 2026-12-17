@@ -56,6 +56,7 @@ function matcherValue(event: HookEventName, payload: Record<string, unknown>): s
     typeof payload[key] === "string" ? (payload[key] as string) : undefined;
   switch (event) {
     case "PreToolUse":
+    case "PermissionRequest":
     case "PostToolUse":
     case "PostToolUseFailure":
       return value("tool_name");
@@ -120,6 +121,13 @@ function mergeRunDecisions(runs: readonly RunResult[]): Decision {
       decision.updatedInput = current.updatedInput;
       decision.updatedInputDialect = current.updatedInputDialect;
     }
+    if (current.updatedPermissions !== undefined) {
+      decision.updatedPermissions = [
+        ...(decision.updatedPermissions ?? []),
+        ...current.updatedPermissions,
+      ];
+    }
+    if (current.permissionInterrupt === true) decision.permissionInterrupt = true;
     decision.additionalContext.push(...current.additionalContext);
     decision.customInstructions.push(...current.customInstructions);
     decision.systemMessages.push(...current.systemMessages);
@@ -180,6 +188,15 @@ export class HookRuntime {
 
   hasDialect(dialect: DialectID): boolean {
     return this.dialects.has(dialect);
+  }
+
+  /** Whether any enabled source listens for the event in the given dialect. */
+  hasEvent(event: HookEventName, dialect: DialectID = "claude-code"): boolean {
+    if (this.input.options.disabledEvents.includes(event)) return false;
+    return this.input.sources.some(
+      (source) =>
+        dialectOf(source) === dialect && source.entries.some((entry) => entry.event === event)
+    );
   }
 
   pendingTrust(): readonly string[] {
@@ -323,6 +340,15 @@ export class HookRuntime {
       return { ...base, status: "skipped", durationMs: elapsed(), message: handler.reason };
     }
 
+    if (handler.type === "prompt" && event === "PermissionRequest") {
+      return {
+        ...base,
+        status: "skipped",
+        durationMs: elapsed(),
+        message: "Claude prompt hooks cannot decide PermissionRequest; use a command or HTTP hook",
+      };
+    }
+
     const key = `${execution.source.id}:${hookFingerprint(execution.source, handler, event, execution.groupMatcher)}`;
     if (handler.once === true && this.once.has(key)) {
       return {
@@ -391,7 +417,9 @@ export class HookRuntime {
         event
       );
       const parsed =
-        dialect === "codex" ? parseCodexCommandOutput(result, event) : parseCommandOutput(result);
+        dialect === "codex"
+          ? parseCodexCommandOutput(result, event)
+          : parseCommandOutput(result, event);
       if (parsed.status === "success" && handler.once === true) this.once.add(key);
       let output = parsed.output;
       let message = parsed.message;

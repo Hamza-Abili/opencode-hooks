@@ -51,6 +51,7 @@ function hasPromptFallback(output: RawHookOutput): boolean {
 function readOutput(value: unknown): RawHookOutput | undefined {
   if (!isObject(value)) return undefined;
   const specific = isObject(value.hookSpecificOutput) ? value.hookSpecificOutput : {};
+  const specificDecision = isObject(specific.decision) ? specific.decision : {};
   const permissionRaw = specific.permissionDecision ?? value.permissionDecision;
   const permission =
     permissionRaw === "allow" || permissionRaw === "ask" || permissionRaw === "deny"
@@ -58,6 +59,7 @@ function readOutput(value: unknown): RawHookOutput | undefined {
       : undefined;
   const decisionRaw = value.decision;
   const decision = decisionRaw === "block" || decisionRaw === "approve" ? decisionRaw : undefined;
+  const behaviorRaw = specificDecision.behavior;
   return {
     continue: booleanValue(value.continue),
     stopReason: stringValue(value.stopReason),
@@ -69,7 +71,17 @@ function readOutput(value: unknown): RawHookOutput | undefined {
     permissionDecisionReason: stringValue(
       specific.permissionDecisionReason ?? value.permissionDecisionReason
     ),
-    updatedInput: isObject(specific.updatedInput) ? specific.updatedInput : undefined,
+    permissionBehavior: behaviorRaw === "allow" || behaviorRaw === "deny" ? behaviorRaw : undefined,
+    permissionMessage: stringValue(specificDecision.message),
+    permissionInterrupt: booleanValue(specificDecision.interrupt),
+    updatedInput: isObject(specificDecision.updatedInput)
+      ? specificDecision.updatedInput
+      : isObject(specific.updatedInput)
+        ? specific.updatedInput
+        : undefined,
+    updatedPermissions: Array.isArray(specificDecision.updatedPermissions)
+      ? specificDecision.updatedPermissions
+      : undefined,
     additionalContext: stringValue(specific.additionalContext ?? value.additionalContext),
     customInstructions: stringValue(specific.customInstructions ?? value.customInstructions),
     retry: booleanValue(specific.retry ?? value.retry),
@@ -88,11 +100,20 @@ export function parseHookJson(text: string): RawHookOutput | undefined {
   }
 }
 
-export function parseCommandOutput(result: ExecResult): ParsedOutput {
+export function parseCommandOutput(result: ExecResult, event?: HookEventName): ParsedOutput {
   if (result.timedOut) {
     return {
       status: "timeout",
       message: `hook timed out${result.error === undefined ? "" : `: ${result.error}`}`,
+    };
+  }
+  if (result.exitCode === 2 && event === "PermissionRequest") {
+    // Claude explicitly does not read exit 2 as a PermissionRequest decision.
+    // It stays a failed run, so `onFailure: "block"` can still deny below.
+    return {
+      status: "error",
+      exitCode: 2,
+      message: firstLine(result.stderr.trim() || "exit 2 is not a PermissionRequest decision"),
     };
   }
   if (result.exitCode === 2) {
@@ -229,12 +250,14 @@ export function mergeDecisions(
   const decision = emptyDecision();
   const reasons: string[] = [];
   for (const input of inputs) {
+    const permissionRequest = event === "PermissionRequest";
     // A command hook that prints JSON keeps its decision, but it is still a
     // failed run when it exits with anything other than 0 or 2. An explicit
     // blocking failure policy must win over that JSON.
     const failedExit = input.exitCode !== undefined && input.exitCode !== 0 && input.exitCode !== 2;
     if (input.onFailure === "block" && failedExit) {
-      decision.blocked = true;
+      if (permissionRequest) decision.permission = "deny";
+      else decision.blocked = true;
       reasons.push(
         input.status === "success" || input.message === undefined
           ? `${input.event} hook failed (exit ${input.exitCode})`
@@ -244,13 +267,54 @@ export function mergeDecisions(
     }
     if (input.status === "error" || input.status === "timeout") {
       if (input.onFailure === "block") {
-        decision.blocked = true;
+        if (permissionRequest) decision.permission = "deny";
+        else decision.blocked = true;
         reasons.push(input.message ?? `${input.event} hook failed`);
       }
       continue;
     }
     if (input.status !== "success" && input.status !== "blocked") continue;
     const output = input.output ?? {};
+    if (permissionRequest) {
+      // PermissionRequest only reads hookSpecificOutput.decision. Top-level
+      // `decision`, `permissionDecision` and prompt `ok` are not decisions here.
+      if (output.continue === false) {
+        decision.stop = true;
+        decision.stopReason =
+          output.stopReason ?? output.reason ?? input.message ?? "stopped by hook";
+      }
+      if (output.systemMessage !== undefined && output.systemMessage.length > 0) {
+        decision.systemMessages.push(output.systemMessage);
+      }
+      if (output.permissionBehavior === "deny") {
+        decision.permission = "deny";
+        reasons.push(
+          output.permissionMessage ??
+            output.reason ??
+            `${input.event} hook denied the permission request`
+        );
+        if (output.permissionInterrupt === true) decision.permissionInterrupt = true;
+      } else if (output.permissionBehavior === "allow" && decision.permission !== "deny") {
+        decision.permission = "allow";
+      }
+      if (output.updatedInput !== undefined) {
+        decision.updatedInput = { ...(decision.updatedInput ?? {}), ...output.updatedInput };
+        decision.updatedInputDialect = dialect;
+      }
+      if (output.updatedPermissions !== undefined) {
+        decision.updatedPermissions = [
+          ...(decision.updatedPermissions ?? []),
+          ...output.updatedPermissions,
+        ];
+      }
+      if (output.additionalContext !== undefined && output.additionalContext.length > 0) {
+        decision.additionalContext.push(output.additionalContext);
+      }
+      if (output.customInstructions !== undefined && output.customInstructions.length > 0) {
+        decision.customInstructions.push(output.customInstructions);
+      }
+      continue;
+    }
     if (output.ok !== undefined) {
       if (output.ok === false) {
         const impossibleStop =

@@ -140,5 +140,10 @@ export function matchesIf(rule: string | undefined, toolName: string, input: unk
 }
 
 export function isToolEvent(event: string): boolean {
-  return event === "PreToolUse" || event === "PostToolUse" || event === "PostToolUseFailure";
+  return (
+    event === "PreToolUse" ||
+    event === "PermissionRequest" ||
+    event === "PostToolUse" ||
+    event === "PostToolUseFailure"
+  );
 }

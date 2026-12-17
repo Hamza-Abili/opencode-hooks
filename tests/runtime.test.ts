@@ -768,3 +768,132 @@ describe("HookRuntime decisions", () => {
     expect(runtime.describe()).toContain("opencode-hooks");
   });
 });
+
+describe("HookRuntime PermissionRequest", () => {
+  test("runs with a PermissionRequest payload and matches tool names", async () => {
+    const { runtime, directory } = await setup([
+      source(
+        [
+          {
+            event: "PermissionRequest",
+            group: {
+              matcher: "Bash",
+              hooks: [cmd("cat > permission-request.json")],
+            },
+          },
+        ],
+        { trustedByDefault: true }
+      ),
+    ]);
+    const result = await runtime.run(
+      "PermissionRequest",
+      {
+        session_id: "ses_1",
+        transcript_path: "",
+        cwd: directory,
+        permission_mode: "default",
+        hook_event_name: "PermissionRequest",
+        tool_name: "Bash",
+        tool_input: { command: "rm -rf build" },
+      },
+      scope
+    );
+    expect(result.decision.permission).toBeUndefined();
+    expect(result.results).toHaveLength(1);
+    const payload = JSON.parse(
+      (await readTextFile(join(directory, "permission-request.json"))) ?? ""
+    );
+    expect(payload.tool_use_id).toBeUndefined();
+    expect(payload.tool_name).toBe("Bash");
+  });
+
+  test("if rules apply to PermissionRequest", async () => {
+    const deny = cmd(
+      'printf \'%s\' \'{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"no rm"}}}\'',
+      { if: "Bash(rm *)" }
+    );
+    const { runtime } = await setup([
+      source([{ event: "PermissionRequest", group: { hooks: [deny] } }], {
+        trustedByDefault: true,
+      }),
+    ]);
+    const dangerous = await runtime.run(
+      "PermissionRequest",
+      { tool_name: "Bash", tool_input: { command: "rm -rf build" } },
+      scope
+    );
+    expect(dangerous.decision.permission).toBe("deny");
+    expect(dangerous.decision.reason).toBe("no rm");
+    const safe = await runtime.run(
+      "PermissionRequest",
+      { tool_name: "Bash", tool_input: { command: "ls" } },
+      scope
+    );
+    expect(safe.decision.permission).toBeUndefined();
+  });
+
+  test("exit 2 is not a decision but onFailure block denies", async () => {
+    const { runtime } = await setup([
+      source([{ event: "PermissionRequest", group: { hooks: [cmd("printf nope >&2; exit 2")] } }], {
+        trustedByDefault: true,
+      }),
+    ]);
+    const soft = await runtime.run(
+      "PermissionRequest",
+      { tool_name: "Bash", tool_input: { command: "ls" } },
+      scope
+    );
+    expect(soft.decision.permission).toBeUndefined();
+    expect(soft.results[0]?.status).toBe("error");
+
+    const { runtime: hardRuntime } = await setup([
+      source(
+        [
+          {
+            event: "PermissionRequest",
+            group: { hooks: [cmd("printf nope >&2; exit 2", { onFailure: "block" })] },
+          },
+        ],
+        { trustedByDefault: true }
+      ),
+    ]);
+    const hard = await hardRuntime.run(
+      "PermissionRequest",
+      { tool_name: "Bash", tool_input: { command: "ls" } },
+      scope
+    );
+    expect(hard.decision.permission).toBe("deny");
+  });
+
+  test("prompt handlers are skipped for PermissionRequest", async () => {
+    let called = 0;
+    const { runtime } = await setup(
+      [
+        source(
+          [
+            {
+              event: "PermissionRequest",
+              group: { hooks: [handler({ type: "prompt", prompt: "review" })] },
+            },
+          ],
+          { trustedByDefault: true }
+        ),
+      ],
+      { allowPromptHooks: true },
+      {
+        generateText: async () => {
+          called += 1;
+          return '{"ok":true}';
+        },
+      }
+    );
+    const result = await runtime.run(
+      "PermissionRequest",
+      { tool_name: "Bash", tool_input: {} },
+      scope
+    );
+    expect(called).toBe(0);
+    expect(result.results[0]?.status).toBe("skipped");
+    expect(result.decision.permission).toBeUndefined();
+  });
+});

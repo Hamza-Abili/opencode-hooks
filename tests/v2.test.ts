@@ -15,6 +15,7 @@ interface Fake {
   permissions: Array<Record<string, unknown>>;
   permissionHooks: Map<string, Callback>;
   generates: Array<Record<string, unknown>>;
+  interrupts: Array<Record<string, unknown>>;
   disposed: number;
 }
 
@@ -26,6 +27,7 @@ function fakeContext(events: Array<{ type: string; data: Record<string, unknown>
   const permissions: Array<Record<string, unknown>> = [];
   const permissionHooks = new Map<string, Callback>();
   const generates: Array<Record<string, unknown>> = [];
+  const interrupts: Array<Record<string, unknown>> = [];
   const fake: Fake = {
     ctx: {},
     hooks,
@@ -35,6 +37,7 @@ function fakeContext(events: Array<{ type: string; data: Record<string, unknown>
     permissions,
     permissionHooks,
     generates,
+    interrupts,
     disposed: 0,
   };
   const disposable = () => ({
@@ -83,7 +86,10 @@ function fakeContext(events: Array<{ type: string; data: Record<string, unknown>
       context: async () => [],
       create: async () => ({}),
       remove: async () => undefined,
-      interrupt: async () => ({}),
+      interrupt: async (input: Record<string, unknown>) => {
+        interrupts.push(input);
+        return {};
+      },
       wait: async () => undefined,
       compact: async () => ({}),
       command: async () => undefined,
@@ -404,6 +410,140 @@ describe("V2 adapter", () => {
     const denied: Record<string, unknown> = { action: "claude_hook", effect: "deny" };
     await evaluate?.(denied);
     expect(denied.effect).toBe("deny");
+  });
+
+  test("PermissionRequest receives a native payload and allows the real ask", async () => {
+    const { fake, directory } = await setupContext({
+      hooks: {
+        PermissionRequest: [
+          {
+            matcher: "Bash",
+            hooks: [
+              {
+                type: "command",
+                command:
+                  'cat > permission-request.json; printf \'%s\' \'{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}\'',
+              },
+            ],
+          },
+        ],
+      },
+    });
+    await fake.hooks.get("execute.before")?.({
+      sessionID: "root",
+      agent: "build",
+      messageID: "m",
+      id: "c",
+      tool: "shell",
+      input: { command: "rm -rf build", timeout: 5 },
+    });
+    const event: Record<string, unknown> = {
+      sessionID: "root",
+      action: "shell",
+      resources: ["rm -rf build"],
+      effect: "ask",
+      source: { type: "tool", messageID: "m", id: "c" },
+    };
+    await fake.permissionHooks.get("evaluate")?.(event);
+    expect(event.effect).toBe("allow");
+    const payload = JSON.parse(
+      (await readTextFile(join(directory, "permission-request.json"))) ?? ""
+    ) as Record<string, unknown>;
+    expect(payload.hook_event_name).toBe("PermissionRequest");
+    expect(payload.tool_name).toBe("Bash");
+    expect(payload.tool_input).toEqual({ command: "rm -rf build", timeout: 5 });
+    expect(payload.tool_use_id).toBeUndefined();
+  });
+
+  test("PermissionRequest denies the real ask with its message and can interrupt", async () => {
+    const { fake } = await setupContext({
+      hooks: {
+        PermissionRequest: [
+          {
+            hooks: [
+              {
+                type: "command",
+                command:
+                  'printf \'%s\' \'{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"no shell","interrupt":true}}}\'',
+              },
+            ],
+          },
+        ],
+      },
+    });
+    await fake.hooks.get("execute.before")?.({
+      sessionID: "root",
+      agent: "build",
+      messageID: "m",
+      id: "c",
+      tool: "shell",
+      input: { command: "rm -rf /" },
+    });
+    const event: Record<string, unknown> = {
+      sessionID: "root",
+      action: "shell",
+      resources: ["rm -rf /"],
+      effect: "ask",
+      source: { type: "tool", messageID: "m", id: "c" },
+    };
+    await fake.permissionHooks.get("evaluate")?.(event);
+    expect(event.effect).toBe("deny");
+    expect(event.message).toBe("no shell");
+    expect(fake.interrupts).toEqual([{ sessionID: "root", resume: false }]);
+  });
+
+  test("PermissionRequest only runs for cached tool asks", async () => {
+    const { fake } = await setupContext({
+      hooks: {
+        PermissionRequest: [
+          {
+            hooks: [
+              {
+                type: "command",
+                command:
+                  'printf \'%s\' \'{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"no"}}}\'',
+              },
+            ],
+          },
+        ],
+      },
+    });
+    const evaluate = fake.permissionHooks.get("evaluate");
+    const base = {
+      sessionID: "root",
+      action: "shell",
+      resources: ["ls"],
+      source: { type: "tool", messageID: "m", id: "c" },
+    };
+    const uncached: Record<string, unknown> = { ...base, effect: "ask" };
+    await evaluate?.(uncached);
+    expect(uncached.effect).toBe("ask");
+
+    const before = {
+      sessionID: "root",
+      agent: "build",
+      messageID: "m",
+      id: "c",
+      tool: "shell",
+      input: { command: "ls" },
+    };
+    await fake.hooks.get("execute.before")?.(before);
+
+    const notAsk: Record<string, unknown> = { ...base, effect: "allow" };
+    await evaluate?.(notAsk);
+    expect(notAsk.effect).toBe("allow");
+    const alreadyDenied: Record<string, unknown> = { ...base, effect: "deny" };
+    await evaluate?.(alreadyDenied);
+    expect(alreadyDenied.effect).toBe("deny");
+
+    await fake.hooks.get("execute.after")?.({
+      ...before,
+      status: "completed",
+      result: { content: "ok" },
+    });
+    const cleaned: Record<string, unknown> = { ...base, effect: "ask" };
+    await evaluate?.(cleaned);
+    expect(cleaned.effect).toBe("ask");
   });
 
   test("PreToolUse ask carries the reason in metadata", async () => {

@@ -102,6 +102,7 @@ describe("matchesIf", () => {
 describe("isToolEvent", () => {
   test("classifies tool events", () => {
     expect(isToolEvent("PreToolUse")).toBe(true);
+    expect(isToolEvent("PermissionRequest")).toBe(true);
     expect(isToolEvent("PostToolUse")).toBe(true);
     expect(isToolEvent("PostToolUseFailure")).toBe(true);
     expect(isToolEvent("Stop")).toBe(false);

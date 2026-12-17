@@ -131,11 +131,7 @@ async function killTree(pid: number | undefined): Promise<void> {
  * the runtime only sees a bounded, structured result.
  */
 export async function runCommand(input: ExecInput, event: string): Promise<ExecResult> {
-  const handlerCommand =
-    process.platform === "win32" && input.handler.commandWindows !== undefined
-      ? input.handler.commandWindows
-      : input.handler.command;
-  const command = substitute(handlerCommand, input.source, input.cwd, event);
+  const command = substitute(input.handler.command, input.source, input.cwd, event);
   const args = input.handler.args?.map((arg) => substitute(arg, input.source, input.cwd, event));
   const env = hookEnvironment(input, event);
   const cwd = commandCwd(input);

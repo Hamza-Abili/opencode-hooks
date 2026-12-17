@@ -22,7 +22,6 @@ function fingerprintPayload(handler: HookHandler): unknown {
       return {
         type: handler.type,
         command: handler.command,
-        ...(handler.commandWindows === undefined ? {} : { commandWindows: handler.commandWindows }),
         args: handler.args ?? null,
         shell: handler.shell ?? null,
         if: handler.if ?? null,

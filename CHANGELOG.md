@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.3.0
+
+Native PermissionRequest support.
+
+- Added Claude `PermissionRequest` hooks for V2 only, run from the permission
+  `evaluate` hook for real OpenCode permission asks. A hook can allow or deny
+  with `hookSpecificOutput.decision`; deny messages flow to V2's permission
+  result, and deny with `interrupt: true` (or `continue: false`) interrupts the
+  session. V1 declares `permission.ask` in its plugin types, but the 1.19.5 host
+  never triggers it, so V1 does not claim this event. Initial `deny` rules are
+  never downgraded and automatic allows never run the hook.
+- PermissionRequest hooks receive `tool_name` and `tool_input` without
+  `tool_use_id`, using the same Claude tool-name and input mapping as
+  `PreToolUse`. `if` rules and tool matchers work on the event. OpenCode does not
+  expose `permission_suggestions`, so that field is omitted.
+- Honest limits: `updatedInput` and `updatedPermissions` are parsed
+  but reported as ignored because OpenCode has no rewrite/update path at the
+  permission boundary; prompt handlers on PermissionRequest are skipped
+  (trace only) because their `ok` result cannot decide this event; exit code 2
+  is a failure, not a decision, and only denies when `onFailure: "block"` is
+  set.
+- Removed the ambiguous Codex `commandWindows` override. It is now parsed only
+  to warn that OpenCode hooks must run under WSL or a POSIX shell on Windows.
+- Added tests for PermissionRequest output parsing, exit-code handling, `if`
+  rules, runtime matching, V2 evaluate behaviour, cache cleanup and Codex
+  `commandWindows` warnings.
+
 ## 0.2.1
 
 Security and compatibility release.

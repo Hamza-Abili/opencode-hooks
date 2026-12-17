@@ -62,6 +62,38 @@ describe("parseHookJson", () => {
     expect(parseHookJson("not json")).toBeUndefined();
   });
 
+  test("reads PermissionRequest decision objects", () => {
+    const output = parseHookJson(
+      JSON.stringify({
+        hookSpecificOutput: {
+          hookEventName: "PermissionRequest",
+          decision: {
+            behavior: "deny",
+            message: "nope",
+            interrupt: true,
+            updatedPermissions: [{ type: "addRules" }],
+          },
+        },
+      })
+    );
+    expect(output?.permissionBehavior).toBe("deny");
+    expect(output?.permissionMessage).toBe("nope");
+    expect(output?.permissionInterrupt).toBe(true);
+    expect(output?.updatedPermissions).toEqual([{ type: "addRules" }]);
+    expect(output?.permissionDecision).toBeUndefined();
+
+    const allow = parseHookJson(
+      JSON.stringify({
+        hookSpecificOutput: {
+          hookEventName: "PermissionRequest",
+          decision: { behavior: "allow", updatedInput: { command: "ls" } },
+        },
+      })
+    );
+    expect(allow?.permissionBehavior).toBe("allow");
+    expect(allow?.updatedInput).toEqual({ command: "ls" });
+  });
+
   test("drops unknown values", () => {
     expect(parseHookJson('{"permissionDecision":"maybe","decision":"nope"}')).toMatchObject({
       permissionDecision: undefined,
@@ -144,6 +176,24 @@ describe("parseCommandOutput", () => {
 
   test("timeout is reported", () => {
     expect(parseCommandOutput(exec({ timedOut: true })).status).toBe("timeout");
+  });
+
+  test("exit 2 is not a PermissionRequest decision", () => {
+    const parsed = parseCommandOutput(
+      exec({
+        exitCode: 2,
+        stdout:
+          '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny"}}}',
+        stderr: "ignored as decision",
+      }),
+      "PermissionRequest"
+    );
+    expect(parsed.status).toBe("error");
+    expect(parsed.output).toBeUndefined();
+    expect(parsed.exitCode).toBe(2);
+    expect(parseCommandOutput(exec({ exitCode: 2, stderr: "blocked" }), "PreToolUse").status).toBe(
+      "blocked"
+    );
   });
 });
 
@@ -385,5 +435,77 @@ describe("mergeDecisions", () => {
       input({ status: "skipped", message: "no" }),
     ]);
     expect(decision.blocked).toBe(false);
+  });
+
+  test("PermissionRequest allows and denies through the decision object", () => {
+    const allow = mergeDecisions("PermissionRequest", [
+      input({ event: "PermissionRequest", output: { permissionBehavior: "allow" } }),
+    ]);
+    expect(allow.permission).toBe("allow");
+    expect(allow.blocked).toBe(false);
+
+    const deny = mergeDecisions("PermissionRequest", [
+      input({ event: "PermissionRequest", output: { permissionBehavior: "allow" } }),
+      input({
+        event: "PermissionRequest",
+        output: { permissionBehavior: "deny", permissionMessage: "no" },
+      }),
+    ]);
+    expect(deny.permission).toBe("deny");
+    expect(deny.blocked).toBe(true);
+    expect(deny.reason).toBe("no");
+  });
+
+  test("PermissionRequest ignores non-native decision fields", () => {
+    const decision = mergeDecisions("PermissionRequest", [
+      input({
+        event: "PermissionRequest",
+        output: {
+          decision: "block",
+          reason: "legacy",
+          permissionDecision: "deny",
+          ok: false,
+        },
+      }),
+    ]);
+    expect(decision.permission).toBeUndefined();
+    expect(decision.blocked).toBe(false);
+  });
+
+  test("PermissionRequest failure onFailure block denies the request", () => {
+    const decision = mergeDecisions("PermissionRequest", [
+      input({ event: "PermissionRequest", status: "error", message: "boom", onFailure: "block" }),
+    ]);
+    expect(decision.permission).toBe("deny");
+    expect(decision.reason).toBe("boom");
+
+    const soft = mergeDecisions("PermissionRequest", [
+      input({ event: "PermissionRequest", status: "error", message: "boom" }),
+    ]);
+    expect(soft.permission).toBeUndefined();
+    expect(soft.blocked).toBe(false);
+  });
+
+  test("PermissionRequest collects rewrites and interrupt for the adapter", () => {
+    const decision = mergeDecisions("PermissionRequest", [
+      input({
+        event: "PermissionRequest",
+        output: {
+          permissionBehavior: "deny",
+          permissionMessage: "halt",
+          permissionInterrupt: true,
+          updatedInput: { command: "ls" },
+          updatedPermissions: [{ type: "addRules" }],
+          continue: false,
+          stopReason: "done",
+        },
+      }),
+    ]);
+    expect(decision.permission).toBe("deny");
+    expect(decision.permissionInterrupt).toBe(true);
+    expect(decision.updatedInput).toEqual({ command: "ls" });
+    expect(decision.updatedPermissions).toEqual([{ type: "addRules" }]);
+    expect(decision.stop).toBe(true);
+    expect(decision.stopReason).toBe("done");
   });
 });

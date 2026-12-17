@@ -49,7 +49,9 @@ describe("Codex parsing", () => {
       },
       "hooks.json"
     );
-    expect(parsed.warnings).toEqual([]);
+    expect(parsed.warnings).toEqual([
+      "hooks.json: PreToolUse: Codex commandWindows is not supported; run OpenCode and Codex hooks under WSL or a POSIX shell",
+    ]);
     expect(parsed.entries).toHaveLength(1);
     expect(parsed.entries[0]?.event).toBe("PreToolUse");
     expect(parsed.entries[0]?.group.matcher).toBe("^Bash$");
@@ -58,8 +60,31 @@ describe("Codex parsing", () => {
       command: "python3 check.py",
       timeout: 5,
       statusMessage: "checking",
-      commandWindows: "py -3 check.py",
     });
+    expect(parsed.entries[0]?.group.hooks[0]).not.toHaveProperty("commandWindows");
+  });
+
+  test("warns that Codex hooks are WSL/POSIX-only", () => {
+    const parsed = parseCodexHooksFile(
+      {
+        hooks: {
+          PreToolUse: [
+            {
+              hooks: [
+                {
+                  type: "command",
+                  command: "python3 check.py",
+                  commandWindows: "py -3 check.py",
+                },
+              ],
+            },
+          ],
+        },
+      },
+      "hooks.json"
+    );
+    expect(parsed.warnings[0]).toContain("commandWindows is not supported");
+    expect(parsed.warnings[0]).toContain("WSL");
   });
 
   test("reports unsupported Codex events and handlers", () => {

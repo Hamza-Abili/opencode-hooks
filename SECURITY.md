@@ -79,7 +79,14 @@ user can read.
   allows.
 - A hook that fails is non-blocking unless `onFailure: "block"` is set. A
   blocking policy applies to any command exit other than 0 or 2, even when the
-  hook printed JSON.
+  hook printed JSON. On `PermissionRequest`, exit code 2 is a failure and not a
+  decision; `onFailure: "block"` denies the request.
+- `PermissionRequest` hooks run only when OpenCode actually asks for permission.
+  A hook decision can allow or deny that ask, but never overrides an existing
+  deny rule and never runs on automatic allows. `updatedInput` and
+  `updatedPermissions` are reported and ignored; `interrupt: true` (or
+  `continue: false`) aborts the session on deny. Prompt hooks cannot decide this
+  event and are skipped; the skip appears only in the trace.
 
 ## Data handling
 
@@ -96,7 +103,11 @@ user can read.
 
 - Command hooks are not sandboxed.
 - `mcp_tool` and `agent` handlers are not executed for either dialect.
-- Claude `Setup` and `PermissionRequest` are not emitted.
+- Claude `Setup` is not emitted. Claude `PermissionRequest` runs only on actual
+  OpenCode asks on V2, omits `permission_suggestions`, skips prompt handlers
+  (trace only), and ignores `updatedInput`/`updatedPermissions` with a status
+  warning. V1 declares `permission.ask` in its plugin types, but the 1.19.5 host
+  never triggers it, so V1 cannot decide this event.
 - Codex `PermissionRequest`, `PreModelRequest`, `PostModelRequest` and
   `Interrupt` are not emitted. Codex inline `config.toml` hooks, managed inline
   hooks, plugins and async delivery are not implemented. Managed
@@ -121,7 +132,8 @@ user can read.
   hook.
 - The Node CLI uses a small built-in YAML subset; OpenCode's Bun runtime uses
   `Bun.YAML`.
-- Windows is not tested. Use WSL.
+- Windows is not supported or tested. Use WSL. Codex `commandWindows` is
+  reported and ignored rather than selecting a native Windows command path.
 - OpenCode V2 must be 2.2.1 or newer for Stop/SubagentStop (`experimental.idle`).
 
 ## Reporting

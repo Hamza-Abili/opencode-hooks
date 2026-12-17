@@ -39,6 +39,28 @@ export function toolPayload(
   };
 }
 
+/**
+ * PermissionRequest receives the same tool fields as PreToolUse but without
+ * `tool_use_id`, plus the optional `permission_suggestions` array.
+ */
+export function permissionRequestPayload(
+  event: HookEventName,
+  scope: RunScope,
+  cwd: string,
+  toolName: string,
+  toolInput: Record<string, unknown>,
+  suggestions?: readonly unknown[]
+): Record<string, unknown> {
+  return {
+    ...basePayload(event, scope, cwd),
+    tool_name: toolName,
+    tool_input: toolInput,
+    ...(suggestions === undefined || suggestions.length === 0
+      ? {}
+      : { permission_suggestions: suggestions }),
+  };
+}
+
 export function sessionStartPayload(
   event: HookEventName,
   scope: RunScope,

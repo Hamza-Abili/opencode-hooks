@@ -55,11 +55,15 @@ function codexCommand(value: Record<string, unknown>): {
   if (value.once !== undefined) warnings.push("Codex hooks do not support once; ignored");
   if (value.onFailure !== undefined) warnings.push("Codex hooks do not support onFailure; ignored");
   if (value.if !== undefined) warnings.push("Codex hooks do not support if; ignored");
+  if (value.commandWindows !== undefined) {
+    warnings.push(
+      "Codex commandWindows is not supported; run OpenCode and Codex hooks under WSL or a POSIX shell"
+    );
+  }
   return {
     handler: {
       type: "command",
       command,
-      commandWindows: stringValue(value.commandWindows),
       timeout: positive(value.timeout),
       statusMessage: stringValue(value.statusMessage),
     },

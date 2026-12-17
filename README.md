@@ -65,7 +65,7 @@ V1 uses the legacy `plugin` list (singular) and the same package:
 
 V2 requires OpenCode **2.2.1 or newer** (the first release with the
 `experimental.idle` hook used for Stop/SubagentStop) and is tested on 2.5.1;
-V1 requires 1.19.5 or newer. Windows is not tested; use WSL.
+V1 requires 1.19.5 or newer. Windows is not supported or tested; use WSL.
 
 Restart OpenCode. The plugin logs:
 
@@ -125,8 +125,10 @@ Add project or system sources explicitly:
 Codex project hooks are untrusted by default, like Claude project hooks. A
 directory source looks for `hooks.json` and `.codex/hooks.json`. Inline
 `[hooks]` in `config.toml` and inline managed hooks in `requirements.toml` are
-reported as unsupported. Codex plugin discovery and Windows are not
-implemented; `commandWindows` is parsed but only used on Windows.
+reported as unsupported. Codex plugin discovery and native Windows are not
+implemented; run OpenCode and Codex hooks under WSL or a POSIX shell.
+`commandWindows` is reported as unsupported and ignored rather than selecting
+an ambiguous Windows command path.
 
 The bridge's trust store is not Codex's native `/hooks` review. `trust: "user"`
 trusts the default user/managed sources for both dialects; project sources,
@@ -230,6 +232,7 @@ Codex matches plain tool names and `|`-separated names exactly. Other patterns u
 | `SessionStart` | yes | yes | Context is injected before the first model call. |
 | `UserPromptSubmit` | yes | yes | Can add context or block; V1 blocks by throwing before the turn. |
 | `PreToolUse` | yes | yes | Deny, ask, allow and `updatedInput`. `allow` means the hook has no objection; OpenCode's own permission rules still apply. V1 has no interactive ask, so `ask` is denied. |
+| `PermissionRequest` | yes | no | V2 only. Runs only for real OpenCode permission asks, never overriding a deny rule and never on automatic allows, through V2's permission `evaluate` hook. V1 declares `permission.ask` in its types, but the 1.19.5 host never triggers it, so V1 does not decide this event. `updatedInput` and `updatedPermissions` are reported and ignored. Exit code 2 is not a decision; `onFailure: "block"` denies. Prompt handlers are skipped (trace only). |
 | `PostToolUse` | yes | yes | `additionalContext` is appended to the tool result; block replaces it. |
 | `PostToolUseFailure` | yes | no | V1 has no reliable failure hook. |
 | `Stop` | yes | partial | V2 continues with a synthetic message; V1 only observes. |
@@ -242,7 +245,7 @@ Codex matches plain tool names and `|`-separated names exactly. Other patterns u
 | `StopFailure` | yes | yes | Observational. |
 
 Claude events recognised but **not** executed: `Setup`,
-`PermissionRequest`, `UserPromptExpansion`, `PermissionDenied`,
+`UserPromptExpansion`, `PermissionDenied`,
 `PostToolBatch`, `MessageDisplay`, `TaskCreated`, `TaskCompleted`,
 `TeammateIdle`, `InstructionsLoaded`, `ConfigChange`, `CwdChanged`,
 `DirectoryAdded`, `FileChanged`, `WorktreeCreate`, `WorktreeRemove`,
@@ -273,7 +276,7 @@ by Codex itself and are reported here too. Codex has no HTTP handler.
 
 | Type | Claude | Codex | Notes |
 | --- | --- | --- | --- |
-| `command` | yes | yes | JSON on stdin, exit code 2, timeout, `statusMessage`. Claude also supports `args`, `shell`, `once`, `async`, `onFailure` and `if`. Codex `async` runs synchronously with a warning; `commandWindows` is Windows-only. |
+| `command` | yes | yes | JSON on stdin, exit code 2, timeout, `statusMessage`. Claude also supports `args`, `shell`, `once`, `async`, `onFailure` and `if`. Codex `async` runs synchronously with a warning; Codex `commandWindows` is reported and ignored, so use WSL or a POSIX shell. |
 | `http` | yes | no | Claude only: POST JSON, header env interpolation, host allowlist, no redirects. |
 | `prompt` | V2 only | no | Claude opt-in with `allowPromptHooks`; Codex parses but does not execute it. |
 | `mcp_tool` | no | no | Both report it as unsupported; it needs an MCP dispatcher the plugin API does not expose. |
@@ -356,15 +359,21 @@ not control.
 - `transcript_path` is an empty string for Claude and `null` for Codex: the
   bridge does not fabricate a native transcript.
 - `permission_mode` is `plan` for the plan agent and `default` otherwise.
-- Claude `Setup` and `PermissionRequest` have no faithful OpenCode equivalent.
-  A PreToolUse `ask` decision opens the normal OpenCode permission prompt.
+- Claude `Setup` has no faithful OpenCode equivalent. On V2, `PermissionRequest`
+  runs only for real OpenCode permission asks, using the permission `evaluate`
+  hook. V1 declares `permission.ask` in its plugin types, but the 1.19.5 host
+  never triggers it, so V1 does not decide this event. `permission_suggestions`
+  are not provided; `updatedInput` and `updatedPermissions` are accepted but
+  ignored with a status warning because OpenCode has no rewrite/update path at
+  that boundary; prompt handlers are skipped and appear only in the trace.
+  Deny reasons reach V2's permission result.
 - Codex `PermissionRequest`, `PreModelRequest`, `PostModelRequest` and
   `Interrupt` are reported as unsupported.
 - Codex `mcp_tool` handlers are reported as unsupported; `prompt`/`agent` are
   parsed but not executed by Codex itself.
 - Codex inline `[hooks]` in `config.toml`, managed inline hooks, plugin
-  discovery and async background delivery are not implemented; Windows is not
-  tested.
+  discovery and native Windows are not implemented; use WSL or a POSIX shell.
+  Codex `commandWindows` is reported and ignored.
 - Codex hooks receive the original patch text for V1 `apply_patch` and V2 `patch`. For structured edit and write tools the bridge synthesises an approximate patch. Patch input rewrites remain unsupported.
 - Codex `model` and `turn_id` are not projected yet; hooks that require them
   should use Claude or wait for a later release. `additionalContextLimit` is not

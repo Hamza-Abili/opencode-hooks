@@ -4,6 +4,7 @@ import { parseOptions } from "./options.ts";
 import {
   compactPayload,
   notificationPayload,
+  permissionRequestPayload,
   promptPayload,
   sessionEndPayload,
   sessionStartPayload,
@@ -84,6 +85,21 @@ interface Tracked {
   stopActive: boolean;
   skills: Set<string>;
 }
+
+interface PendingPermission {
+  readonly sessionID: string;
+  readonly claudeName: string;
+  readonly claudeInput: Record<string, unknown>;
+  readonly at: number;
+}
+
+/**
+ * A tool permission ask follows `execute.before`, so the PreToolUse payload is
+ * the only place that still knows the tool name and arguments. Keep a bounded,
+ * short-lived cache keyed by the permission source identity.
+ */
+const PERMISSION_CACHE_LIMIT = 512;
+const PERMISSION_CACHE_TTL_MS = 10 * 60 * 1000;
 
 function object(value: unknown): Json {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -220,13 +236,6 @@ export async function setup(
   await runtime.prefetchTrust();
 
   const disposables: Disposable[] = [];
-  if (permission?.hook !== undefined) {
-    disposables.push(
-      await permission.hook("evaluate", (event) => {
-        if (event.action === "claude_hook" && event.effect !== "deny") event.effect = "ask";
-      })
-    );
-  }
   const controller = new AbortController();
   const sessions = new Map<string, Tracked>();
 
@@ -247,6 +256,82 @@ export async function setup(
       activeSkills: current.skills,
     };
   };
+
+  const pendingPermissions = new Map<string, PendingPermission>();
+  const permissionKey = (sessionID: string, messageID: unknown, id: unknown): string =>
+    `${sessionID}\u0000${typeof messageID === "string" ? messageID : ""}\u0000${
+      typeof id === "string" ? id : ""
+    }`;
+
+  const prunePermissions = (now: number): void => {
+    for (const [key, entry] of pendingPermissions) {
+      if (now - entry.at > PERMISSION_CACHE_TTL_MS) pendingPermissions.delete(key);
+    }
+    while (pendingPermissions.size > PERMISSION_CACHE_LIMIT) {
+      const oldest = pendingPermissions.keys().next().value;
+      if (oldest === undefined) break;
+      pendingPermissions.delete(oldest);
+    }
+  };
+
+  if (permission?.hook !== undefined) {
+    disposables.push(
+      await permission.hook("evaluate", async (event) => {
+        if (event.action === "claude_hook") {
+          if (event.effect !== "deny") event.effect = "ask";
+          return;
+        }
+        if (event.effect !== "ask" || !runtime.hasEvent("PermissionRequest")) return;
+        const source = object(event.source);
+        if (source.type !== "tool") return;
+        const sessionID = typeof event.sessionID === "string" ? event.sessionID : "";
+        if (sessionID.length === 0) return;
+        const key = permissionKey(sessionID, source.messageID, source.id);
+        const pending = pendingPermissions.get(key);
+        if (pending === undefined) return;
+
+        const scope = scopeFor(sessionID);
+        const result = await runHooks(
+          runtime,
+          "PermissionRequest",
+          {
+            claude: permissionRequestPayload(
+              "PermissionRequest",
+              scope,
+              directory,
+              pending.claudeName,
+              pending.claudeInput
+            ),
+          },
+          scope
+        );
+        for (const message of result.decision.systemMessages) host.status?.(message);
+        if (result.decision.updatedInput !== undefined) {
+          host.status?.(
+            "PermissionRequest updatedInput was ignored: OpenCode has already fixed the tool input"
+          );
+        }
+        if (result.decision.updatedPermissions !== undefined) {
+          host.status?.(
+            "PermissionRequest updatedPermissions was ignored: OpenCode has no permission-update API"
+          );
+        }
+        if (result.decision.permission === "deny" || result.decision.blocked) {
+          event.effect = "deny";
+          event.message = result.decision.reason ?? "denied by PermissionRequest hook";
+          pendingPermissions.delete(key);
+          if (result.decision.permissionInterrupt === true || result.decision.stop) {
+            void ctx.session.interrupt({ sessionID, resume: false }).catch(() => undefined);
+          }
+          return;
+        }
+        if (result.decision.permission === "allow") event.effect = "allow";
+        if (result.decision.stop) {
+          void ctx.session.interrupt({ sessionID, resume: false }).catch(() => undefined);
+        }
+      })
+    );
+  }
 
   const register = async (
     name: string,
@@ -388,12 +473,29 @@ export async function setup(
           }`
         );
     }
+    if (runtime.hasEvent("PermissionRequest")) {
+      const messageID = event.messageID;
+      const callID = event.id;
+      if (typeof messageID === "string" && typeof callID === "string") {
+        const now = Date.now();
+        pendingPermissions.set(permissionKey(sessionID, messageID, callID), {
+          sessionID,
+          claudeName: claudeToolName(tool, servers),
+          claudeInput: claudeToolInput(tool, event.input),
+          at: now,
+        });
+        prunePermissions(now);
+      }
+    }
   });
 
   // PostToolUse / PostToolUseFailure ----------------------------------------
   await registerTool("execute.after", async (event) => {
     const sessionID = typeof event.sessionID === "string" ? event.sessionID : "";
     if (sessionID.length === 0) return;
+    if (typeof event.messageID === "string" && typeof event.id === "string") {
+      pendingPermissions.delete(permissionKey(sessionID, event.messageID, event.id));
+    }
     runtime.noteActivity(sessionID);
     const tool = typeof event.tool === "string" ? event.tool : "";
     const claudeName = claudeToolName(tool, servers);

@@ -7,6 +7,7 @@ export const CLAUDE_HOOK_EVENTS = [
   "SessionStart",
   "UserPromptSubmit",
   "PreToolUse",
+  "PermissionRequest",
   "PostToolUse",
   "PostToolUseFailure",
   "Notification",
@@ -59,7 +60,6 @@ export type SupportedHandlerType = (typeof SUPPORTED_HANDLERS)[number];
  */
 export const KNOWN_UNSUPPORTED_EVENTS = [
   "Setup",
-  "PermissionRequest",
   "UserPromptExpansion",
   "PermissionDenied",
   "PostToolBatch",
@@ -87,8 +87,6 @@ export type Scope = "user" | "project" | "local" | "managed" | "plugin" | "skill
 export interface CommandHook {
   readonly type: "command";
   readonly command: string;
-  /** Codex Windows-only command override. */
-  readonly commandWindows?: string;
   readonly args?: readonly string[];
   readonly async?: boolean;
   readonly asyncRewake?: boolean;
@@ -268,7 +266,15 @@ export interface RawHookOutput {
   readonly reason?: string;
   readonly permissionDecision?: "allow" | "ask" | "deny";
   readonly permissionDecisionReason?: string;
+  /** PermissionRequest only: `hookSpecificOutput.decision.behavior`. */
+  readonly permissionBehavior?: "allow" | "deny";
+  /** PermissionRequest only: the deny message. */
+  readonly permissionMessage?: string;
+  /** PermissionRequest only: stop the turn after denying. */
+  readonly permissionInterrupt?: boolean;
   readonly updatedInput?: Readonly<Record<string, unknown>>;
+  /** PermissionRequest only: permission rule updates offered by the hook. */
+  readonly updatedPermissions?: readonly unknown[];
   readonly additionalContext?: string;
   readonly customInstructions?: string;
   readonly retry?: boolean;
@@ -287,6 +293,10 @@ export interface Decision {
   updatedInput?: Record<string, unknown>;
   /** Which dialect produced `updatedInput`; used to translate it back. */
   updatedInputDialect?: DialectID;
+  /** PermissionRequest only: accepted syntax, but OpenCode has no update API. */
+  updatedPermissions?: readonly unknown[];
+  /** PermissionRequest only: deny with `interrupt: true`. */
+  permissionInterrupt?: boolean;
   additionalContext: string[];
   customInstructions: string[];
   systemMessages: string[];
