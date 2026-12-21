@@ -25,6 +25,10 @@ export interface DiscoverInput {
   readonly env?: Readonly<Record<string, string | undefined>>;
 }
 
+function isHome({ directory, home }: DiscoverInput): boolean {
+  return resolve(directory) === resolve(home);
+}
+
 const SETTINGS_ORDER: ReadonlyArray<{
   scope: Scope;
   trusted: boolean;
@@ -32,7 +36,11 @@ const SETTINGS_ORDER: ReadonlyArray<{
 }> = [
   { scope: "managed", trusted: true, path: managedSettingsPath },
   { scope: "user", trusted: true, path: (i) => join(i.home, ".claude", "settings.json") },
-  { scope: "project", trusted: false, path: (i) => join(i.directory, ".claude", "settings.json") },
+  {
+    scope: "project",
+    trusted: false,
+    path: (i) => (isHome(i) ? undefined : join(i.directory, ".claude", "settings.json")),
+  },
   {
     scope: "local",
     trusted: false,
@@ -263,7 +271,8 @@ async function skillsDirectoryPlugins(
   warnings: string[]
 ): Promise<HookSource[]> {
   const root = pluginRootFor(input);
-  const roots = [join(input.home, ".claude", "skills"), join(input.directory, ".claude", "skills")];
+  const roots = [join(input.home, ".claude", "skills")];
+  if (!isHome(input)) roots.push(join(input.directory, ".claude", "skills"));
   const output: HookSource[] = [];
   for (const skillsRoot of roots) {
     for (const entry of await safeReaddir(skillsRoot)) {
@@ -288,16 +297,13 @@ async function skillsDirectoryPlugins(
   return output;
 }
 
-async function agentSources(
-  directory: string,
-  home: string,
-  warnings: string[]
-): Promise<HookSource[]> {
+async function agentSources(input: DiscoverInput, warnings: string[]): Promise<HookSource[]> {
   const output: HookSource[] = [];
   for (const [scope, root] of [
-    ["user", join(home, ".claude", "agents")],
-    ["project", join(directory, ".claude", "agents")],
+    ["user", join(input.home, ".claude", "agents")],
+    ["project", join(input.directory, ".claude", "agents")],
   ] as const) {
+    if (scope === "project" && isHome(input)) continue;
     for (const path of await walkMarkdown(root)) {
       const text = await readTextFile(path);
       if (text === undefined) continue;
@@ -518,7 +524,7 @@ async function discoverClaude(input: DiscoverInput): Promise<Discovered> {
   }
 
   if (!restrictManaged) {
-    sources.push(...(await agentSources(input.directory, input.home, warnings)));
+    sources.push(...(await agentSources(input, warnings)));
     sources.push(...(await skillSources(input.skills ?? [], warnings)));
   }
 

@@ -84,6 +84,10 @@ Claude Code discovery is unchanged and enabled by default. It reads:
 - Claude subagent frontmatter (`~/.claude/agents`, `.claude/agents`)
 - OpenCode skills with `hooks:` frontmatter (V2 registry, V1 filesystem scan)
 
+When the project directory is your home directory, the plugin loads user
+settings, skills-directory plugins and subagent hooks once. It still reads
+`.claude/settings.local.json` with its usual project trust rules.
+
 ### Codex
 
 Codex support is opt-in so upgrading a Claude-only install never starts a new
