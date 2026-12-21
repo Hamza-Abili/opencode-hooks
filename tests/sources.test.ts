@@ -39,6 +39,38 @@ describe("discover settings", () => {
     expect(result.sources.find((source) => source.scope === "local")?.trustedByDefault).toBe(false);
   });
 
+  test("home hooks load once without changing trust", async () => {
+    const { directory, home } = await project();
+    const settings = { hooks: { Stop: [{ hooks: [commandHook] }] } };
+    await writeJson(join(home, ".claude", "settings.json"), settings);
+    await writeJson(join(home, ".claude", "settings.local.json"), settings);
+    const plugin = join(home, ".claude", "skills", "demo");
+    await writeJson(join(plugin, ".claude-plugin", "plugin.json"), {
+      name: "demo",
+      defaultEnabled: true,
+    });
+    await writeJson(join(plugin, "hooks", "hooks.json"), settings);
+    await writeText(
+      join(home, ".claude", "agents", "demo.md"),
+      "---\nname: demo\nhooks:\n  Stop:\n    - hooks:\n        - type: command\n          command: echo ok\n---\n"
+    );
+    const result = await discover({
+      directory: home,
+      home,
+      options: parseOptions(
+        { managedSettings: join(directory, "managed-settings.json") },
+        home,
+        home
+      ),
+    });
+    expect(result.sources.map((s) => [s.scope, s.trustedByDefault])).toEqual([
+      ["user", true],
+      ["local", false],
+      ["plugin", false],
+      ["agent", false],
+    ]);
+  });
+
   test("enabledPlugins precedence: project disables a user-enabled plugin", async () => {
     const { directory, home } = await project();
     const plugin = join(directory, "plugin");
