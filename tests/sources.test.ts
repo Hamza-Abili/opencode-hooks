@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { symlink } from "node:fs/promises";
 import { join } from "node:path";
 import { parseOptions } from "../src/options.ts";
 import { discover } from "../src/sources.ts";
@@ -39,8 +40,13 @@ describe("discover settings", () => {
     expect(result.sources.find((source) => source.scope === "local")?.trustedByDefault).toBe(false);
   });
 
-  test("home hooks load once without changing trust", async () => {
+  test.each([
+    ["the same path", false, false],
+    ["a symlinked home", true, false],
+    ["a symlinked project directory", false, true],
+  ])("home hooks load once without changing trust (%s)", async (_, linkHome, linkProject) => {
     const { directory, home } = await project();
+    const link = join(directory, "home-link");
     const settings = { hooks: { Stop: [{ hooks: [commandHook] }] } };
     await writeJson(join(home, ".claude", "settings.json"), settings);
     await writeJson(join(home, ".claude", "settings.local.json"), settings);
@@ -54,13 +60,16 @@ describe("discover settings", () => {
       join(home, ".claude", "agents", "demo.md"),
       "---\nname: demo\nhooks:\n  Stop:\n    - hooks:\n        - type: command\n          command: echo ok\n---\n"
     );
+    await symlink(home, link);
+    const homeInput = linkHome ? link : home;
+    const projectInput = linkProject ? link : home;
     const result = await discover({
-      directory: home,
-      home,
+      directory: projectInput,
+      home: homeInput,
       options: parseOptions(
         { managedSettings: join(directory, "managed-settings.json") },
-        home,
-        home
+        projectInput,
+        homeInput
       ),
     });
     expect(result.sources.map((s) => [s.scope, s.trustedByDefault])).toEqual([
