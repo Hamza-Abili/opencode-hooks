@@ -237,6 +237,16 @@ export function parseSettingsHooks(value: unknown, label: string): ParsedHooks {
       disabledAll: false,
     };
   }
+  // Most settings files configure permissions, models or env and have no hooks.
+  if (value.hooks === undefined) {
+    return {
+      entries: [],
+      warnings: [],
+      unsupportedEvents: [],
+      unsupportedHandlers: [],
+      disabledAll: false,
+    };
+  }
   return parseHooksMap(value.hooks, label);
 }
 
