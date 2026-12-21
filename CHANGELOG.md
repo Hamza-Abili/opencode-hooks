@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.1
+
+Claude discovery fix when the project directory is the home directory.
+
+- When OpenCode starts in the home directory, Claude discovery no longer reads
+  `~/.claude/settings.json`, skills-directory plugins and subagent definitions a
+  second time as project sources. Each source now appears once, so its hooks
+  run once. User settings stay trusted and `.claude/settings.local.json` keeps
+  its local, untrusted scope. Codex discovery already deduplicated these paths.
+  Reported in #24 and fixed in #23 by @aaron13100.
+- Added a regression test for discovery with the home directory as project.
+
 ## 0.3.0
 
 Native PermissionRequest support.
