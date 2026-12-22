@@ -764,13 +764,26 @@ describe("Review round 1 (BLOCK fixes)", () => {
       "+A=2",
       "\t*** End Patch",
     ].join("\n");
+    // Inside a V2 Update body only the line end is trimmed: the indented
+    // header is a context line and its hunk belongs to notes.txt.
     const files = parsePatchFiles(patch);
-    expect(files.map((file) => file.path)).toEqual(["notes.txt", ".env"]);
-    expect(files[0]?.added).toEqual(["b"]);
-    const calls = claudeToolCalls("patch", { patchText: patch }, "v2", [], "/p");
-    expect(matchesIf("Edit(.env)", "Edit", calls[1]?.input, { cwd: "/p" })).toBe(true);
+    expect(files.map((file) => file.path)).toEqual(["notes.txt"]);
+    expect(files[0]?.added).toEqual(["b", "A=2"]);
+    expect(files[0]?.removed).toEqual(["a", "A=1"]);
+    // At the top level and after an Add body V2 trims: an indented header
+    // starts its own file.
+    const added = [
+      "*** Begin Patch",
+      "*** Add File: notes.txt",
+      "+hi",
+      "  *** Add File: .env",
+      "+S=1",
+    ];
+    const calls = claudeToolCalls("patch", { patchText: added.join("\n") }, "v2", [], "/p");
+    expect(calls.map((call) => call.input.file_path)).toEqual(["/p/notes.txt", "/p/.env"]);
+    expect(matchesIf("Edit(.env)", "Write", calls[1]?.input, { cwd: "/p" })).toBe(true);
     expect(parsePatchFiles("  *** Add File: a\n+x\n   *** Move to: b")).toEqual([
-      { kind: "add", path: "a", movePath: "b", added: ["x"], removed: [] },
+      { kind: "add", path: "a", added: ["x"], removed: [] },
     ]);
   });
 });
@@ -902,5 +915,79 @@ describe("Review round 1 (advisories)", () => {
     await unlink(lock);
     await pending;
     expect(await readFile(file, "utf8")).toContain("echo live");
+  });
+});
+
+describe("Review round 3: patch bodies follow each host parser (#30)", () => {
+  test("V2: a header-like context line inside an update stays in the update", () => {
+    const patch = [
+      "*** Begin Patch",
+      "*** Update File: docs.md",
+      "@@",
+      " *** Add File: x",
+      "-old",
+      "+SECRET=1",
+      "*** End Patch",
+    ].join("\n");
+    expect(parsePatchFiles(patch, "v2")).toEqual([
+      { kind: "update", path: "docs.md", added: ["SECRET=1"], removed: ["old"] },
+    ]);
+    const endLike = patch.replace(" *** Add File: x", " *** End Patch");
+    expect(parsePatchFiles(endLike, "v2")[0]).toEqual({
+      kind: "update",
+      path: "docs.md",
+      added: ["SECRET=1"],
+      removed: ["old"],
+    });
+  });
+
+  test("V1: an indented header in an Add body is skipped, its + lines stay with the file", () => {
+    const patch = [
+      "*** Begin Patch",
+      "*** Add File: notes.txt",
+      "+hi",
+      " *** Add File: .env",
+      "+SECRET=1",
+      "*** End Patch",
+    ].join("\n");
+    expect(parsePatchFiles(patch, "v1")).toEqual([
+      { kind: "add", path: "notes.txt", added: ["hi", "SECRET=1"], removed: [] },
+    ]);
+    const calls = claudeToolCalls("apply_patch", { patchText: patch }, "v1", [], "/p");
+    expect(calls).toEqual([
+      { name: "Write", input: { file_path: "/p/notes.txt", content: "hi\nSECRET=1" } },
+    ]);
+  });
+
+  test("V1 needs headers at column 0 and accepts a missing space after the colon", () => {
+    const patch = [
+      "*** Begin Patch",
+      "*** Update File:a.ts",
+      "*** Move to:b.ts",
+      "@@",
+      "-x",
+      "+y",
+      "*** End Patch",
+    ].join("\n");
+    expect(parsePatchFiles(patch, "v1")).toEqual([
+      { kind: "update", path: "a.ts", movePath: "b.ts", added: ["y"], removed: ["x"] },
+    ]);
+    expect(parsePatchFiles("  *** Add File: a\n+x", "v1")).toEqual([]);
+  });
+
+  test("V2 reads a move after End of File markers; V1 only right after the header", () => {
+    for (const eof of ["*** End of File", "*** End of File\n*** End of File"]) {
+      const patch = `*** Begin Patch\n*** Update File: a.txt\n${eof}\n*** Move to: .env\n@@\n-x\n+y\n*** End Patch`;
+      const calls = claudeToolCalls("patch", { patchText: patch }, "v2", [], "/p");
+      expect(calls.map((call) => [call.name, call.input.file_path])).toEqual([
+        ["Edit", "/p/a.txt"],
+        ["Edit", "/p/.env"],
+      ]);
+    }
+    const late =
+      "*** Begin Patch\n*** Update File: a.txt\n@@\n-x\n*** Move to: b.txt\n+z\n*** End Patch";
+    expect(parsePatchFiles(late, "v1")).toEqual([
+      { kind: "update", path: "a.txt", added: [], removed: ["x"] },
+    ]);
   });
 });

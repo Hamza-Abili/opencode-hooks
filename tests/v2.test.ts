@@ -455,6 +455,43 @@ describe("V2 adapter", () => {
     expect(payload.tool_use_id).toBeUndefined();
   });
 
+  test("a PermissionRequest allow for one file of a patch does not approve the others", async () => {
+    const allowSrc =
+      "grep -q 'src/a.ts' && printf '%s' " +
+      '\'{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}\' || true';
+    const { fake } = await setupContext({
+      hooks: {
+        PermissionRequest: [
+          { matcher: "Edit|Write", hooks: [{ type: "command", command: allowSrc }] },
+        ],
+      },
+    });
+    const ask = async (id: string, patchText: string) => {
+      await fake.hooks.get("execute.before")?.({
+        sessionID: "root",
+        agent: "build",
+        messageID: "m",
+        id,
+        tool: "patch",
+        input: { patchText },
+      });
+      const event: Record<string, unknown> = {
+        sessionID: "root",
+        action: "edit",
+        resources: [],
+        effect: "ask",
+        source: { type: "tool", messageID: "m", id },
+      };
+      await fake.permissionHooks.get("evaluate")?.(event);
+      return event.effect;
+    };
+    const update = (file: string) => `*** Update File: ${file}\n@@\n-a\n+b\n`;
+    expect(await ask("one", `*** Begin Patch\n${update("src/a.ts")}*** End Patch`)).toBe("allow");
+    expect(
+      await ask("two", `*** Begin Patch\n${update("src/a.ts")}${update(".env")}*** End Patch`)
+    ).toBe("ask");
+  });
+
   test("PermissionRequest denies the real ask with its message and can interrupt", async () => {
     const { fake } = await setupContext({
       hooks: {

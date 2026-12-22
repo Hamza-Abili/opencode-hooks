@@ -60,6 +60,15 @@ export async function runToolHooks(
     ),
   ]);
   const decision = mergeRunDecisions(runs);
+  // One OpenCode call (and one permission answer) covers every file of the
+  // patch: an "allow" for one file must not approve the others. It holds only
+  // when every per-file run allowed; ask/deny still win as usual.
+  if (decision.permission === "allow" && runs.some((run) => run.decision.permission !== "allow")) {
+    decision.permission = undefined;
+    decision.systemMessages.push(
+      "ignored allow: a hook allowed only some files of this patch; OpenCode asks as usual"
+    );
+  }
   if (decision.updatedInput !== undefined && decision.updatedInputDialect !== "codex") {
     decision.updatedInput = undefined;
     decision.systemMessages.push(

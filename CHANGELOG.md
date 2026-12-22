@@ -7,6 +7,12 @@ behaviour; read the "Behaviour changes" list before upgrading.
 
 Security / correctness:
 
+- A patch is one OpenCode permission answer for all of its files: a
+  `PermissionRequest` allow from a hook now holds only when the hooks allowed
+  every file of the patch; otherwise OpenCode asks as usual. Patch bodies are
+  read the way each host parses them (V2 trims headers only outside an
+  Update body, V1 never trims), so hunk lines reach the file OpenCode really
+  changes. Both points were raised by @aaron13100 in #30.
 - `if` Bash rules now fail toward running the hook. A quote-aware lexer splits
   `&&`, `||`, `;`, `|`, `&` and newlines, ignores comments, strips leading
   assignments (including quoted values such as `FOO="bar"`) and redirections,

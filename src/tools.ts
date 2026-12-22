@@ -34,40 +34,96 @@ export interface PatchFile {
 /**
  * Parse the file headers of an OpenCode/Codex `apply_patch` patch
  * (`*** Add File:`, `*** Update File:` with optional `*** Move to:`, and
- * `*** Delete File:`). Hunk lines are collected only for hook context.
+ * `*** Delete File:`) the way the host's own parser reads it, so the body
+ * lines reach the file OpenCode really changes:
+ *
+ * - V2 (2.6.x) trims a line at the top level and in an Add body, so an
+ *   indented header starts a new file there; inside an Update body only the
+ *   line end is trimmed, so an indented header-like line is a context line.
+ *   `*** Move to:` is read only on the line after the Update header.
+ * - V1 (1.19.x) never trims: a header must start at column 0, any line
+ *   starting with `***` ends an Add/Update body, and an Add body keeps only
+ *   `+` lines (an indented header-like line is skipped).
+ *
+ * The whole text is read, also outside `*** Begin Patch`/`*** End Patch`;
+ * that can only report extra files. Headers accept a missing space after the colon (V1 does; V2 rejects such a
+ * patch, so the leniency only causes extra hook runs). Hunk lines are
+ * collected for hook context.
  */
-export function parsePatchFiles(text: string): PatchFile[] {
-  const output: Array<{
+export function parsePatchFiles(text: string, dialect: Dialect = "v2"): PatchFile[] {
+  type Entry = {
     kind: PatchFile["kind"];
     path: string;
     movePath?: string;
     added: string[];
     removed: string[];
-  }> = [];
-  let current: (typeof output)[number] | undefined;
-  for (const rawLine of text.split(/\r?\n/)) {
-    // OpenCode matches patch markers on the trimmed line, so an indented
-    // header still starts a new file.
-    const line = rawLine.trim();
+  };
+  const output: Entry[] = [];
+  let current: Entry | undefined;
+  // An object: TypeScript does not see `top()` reassigning a plain local.
+  const parser: { state: "top" | "add" | "update" } = { state: "top" };
+  let afterUpdateHeader = false;
+  const isMarker = (line: string): boolean =>
+    line.startsWith("*** End Patch") || /^\*\*\* (Add|Update|Delete) File:/.test(line);
+  const top = (line: string): void => {
+    current = undefined;
+    parser.state = "top";
     const header = /^\*\*\* (Add|Update|Delete) File:\s*(.+?)\s*$/.exec(line);
-    if (header !== null) {
-      const kind = header[1] === "Add" ? "add" : header[1] === "Update" ? "update" : "delete";
-      current = { kind, path: header[2] ?? "", added: [], removed: [] };
-      if (current.path.length > 0) output.push(current);
-      continue;
-    }
-    const move = /^\*\*\* Move to:\s*(.+?)\s*$/.exec(line);
-    if (move !== null && current !== undefined) {
-      current.movePath = move[1];
-      continue;
-    }
-    if (line.startsWith("***")) {
-      if (line.startsWith("*** End Patch")) current = undefined;
-      continue;
+    if (header === null) return;
+    const kind = header[1] === "Add" ? "add" : header[1] === "Update" ? "update" : "delete";
+    const entry: Entry = { kind, path: header[2] ?? "", added: [], removed: [] };
+    if (entry.path.length === 0) return;
+    output.push(entry);
+    if (kind === "delete") return;
+    current = entry;
+    parser.state = kind;
+    afterUpdateHeader = kind === "update";
+  };
+  for (const raw of text.split(/\r?\n/)) {
+    if (dialect === "v1") {
+      const first = afterUpdateHeader;
+      afterUpdateHeader = false;
+      if (parser.state !== "top" && raw.startsWith("***")) {
+        // V1 reads a move only on the line right after the Update header.
+        const move = /^\*\*\* Move to:\s*(.+?)\s*$/.exec(raw);
+        if (first && move !== null && current !== undefined) {
+          current.movePath = move[1];
+          continue;
+        }
+        top(raw);
+        continue;
+      }
+      if (parser.state === "top") {
+        top(raw);
+        continue;
+      }
+    } else {
+      if (parser.state === "update") {
+        const line = raw.trimEnd();
+        // V2 skips any `*** End of File` lines before reading the move.
+        if (afterUpdateHeader && line === "*** End of File") continue;
+        const move = /^\*\*\* Move to:\s*(.+?)\s*$/.exec(line);
+        if (afterUpdateHeader && move !== null && current !== undefined) {
+          current.movePath = move[1];
+          afterUpdateHeader = false;
+          continue;
+        }
+        afterUpdateHeader = false;
+        if (isMarker(line)) {
+          top(line);
+          continue;
+        }
+      } else {
+        const line = raw.trim();
+        if (parser.state === "top" || isMarker(line)) {
+          top(line);
+          continue;
+        }
+      }
     }
     if (current === undefined) continue;
-    if (rawLine.startsWith("+")) current.added.push(rawLine.slice(1));
-    else if (rawLine.startsWith("-")) current.removed.push(rawLine.slice(1));
+    if (raw.startsWith("+")) current.added.push(raw.slice(1));
+    else if (raw.startsWith("-") && parser.state === "update") current.removed.push(raw.slice(1));
   }
   return output;
 }
@@ -109,7 +165,7 @@ export function claudeToolCalls(
     return [{ name, input: claudeToolInput(opencodeTool, input, dialect) }];
   }
   const text = patchSource(object(input)) ?? "";
-  const files = parsePatchFiles(text);
+  const files = parsePatchFiles(text, dialect);
   if (files.length === 0) return [{ name: "Edit", input: { patch_text: text } }];
   const calls: ClaudeToolCall[] = [];
   for (const file of files) {
