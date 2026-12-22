@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.2
+
+Claude discovery fixes from @aaron13100 (#25, #26).
+
+- A symlinked home directory (for example `/home` -> `/var/home` on Fedora
+  Atomic) is now recognised as the home directory, so user settings,
+  skills-directory plugins and subagent hooks still load once when the host
+  passes the other path spelling. The check compares real paths and falls back
+  to `resolve()` when `realpath` fails.
+- Claude `settings.json` files without a `hooks` key (for example files that
+  only set permissions, a model or env) no longer produce a
+  `hooks is not an object` doctor warning. A present but non-object `hooks`
+  value still warns, and plugin hook files still require `hooks`.
+- Added regression tests for both cases.
+
 ## 0.3.1
 
 Claude discovery fix when the project directory is the home directory.
