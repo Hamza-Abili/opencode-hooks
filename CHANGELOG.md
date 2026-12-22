@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.3
+
+Symlink containment hardening for hook paths.
+
+- The managed-settings guard in Claude discovery now compares canonical paths,
+  so a managed-settings path pointing inside a project directory spelled
+  through a symlink no longer bypasses the guard and loads as trusted managed
+  settings (#27).
+- Plugin hook containment now compares canonical paths too. A manifest hooks
+  entry or the implicit `hooks/hooks.json` that resolves outside the plugin
+  root through a symlink is rejected; a symlinked plugin install path and
+  symlinks inside the root keep working (#28).
+- Added regression tests for both escape directions and the implicit plugin
+  hook file.
+
 ## 0.3.2
 
 Claude discovery fixes from @aaron13100 (#25, #26).
