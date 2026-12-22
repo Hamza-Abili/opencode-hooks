@@ -37,6 +37,14 @@ describe("parseSettingsHooks", () => {
     });
   });
 
+  test("settings without hooks parse silently, malformed hooks still warn", () => {
+    const permissionsOnly = parseSettingsHooks({ permissions: { allow: [] } }, "settings.json");
+    expect(permissionsOnly.entries).toHaveLength(0);
+    expect(permissionsOnly.warnings).toEqual([]);
+    const malformed = parseSettingsHooks({ hooks: "nope" }, "settings.json");
+    expect(malformed.warnings).toEqual(["settings.json: hooks is not an object"]);
+  });
+
   test("reports unsupported events without dropping known ones", () => {
     const parsed = parseSettingsHooks(
       {

@@ -71,6 +71,29 @@ describe("discover settings", () => {
     ]);
   });
 
+  test("settings files without hooks add no warning", async () => {
+    const { directory, home } = await project();
+    await writeJson(join(home, ".claude", "settings.json"), { model: "sonnet" });
+    await writeJson(join(directory, ".claude", "settings.json"), {
+      permissions: { allow: ["Bash(git status)"] },
+    });
+    await writeJson(join(directory, ".claude", "settings.local.json"), {
+      hooks: { Stop: [{ hooks: [commandHook] }] },
+    });
+
+    const managedSettings = join(directory, "managed-settings.json");
+    const result = await discover({
+      directory,
+      home,
+      options: opts(directory, { managedSettings }),
+    });
+    const claude = result.sources.filter((source) => source.dialect === "claude-code");
+    expect(claude.map((source) => source.scope)).toEqual(["local"]);
+    expect(result.warnings.filter((warning) => warning.includes("hooks is not an object"))).toEqual(
+      []
+    );
+  });
+
   test("enabledPlugins precedence: project disables a user-enabled plugin", async () => {
     const { directory, home } = await project();
     const plugin = join(directory, "plugin");
