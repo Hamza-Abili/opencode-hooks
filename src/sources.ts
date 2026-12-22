@@ -26,8 +26,9 @@ export interface DiscoverInput {
   readonly env?: Readonly<Record<string, string | undefined>>;
 }
 
-// Compare real paths so a symlinked home (for example /home -> /var/home) is
-// still recognised when the host passes the other spelling.
+// Compare real paths so a symlinked home or project directory (for example
+// /home -> /var/home) is still recognised when the host passes the other
+// spelling.
 function canonicalSync(path: string): string {
   try {
     return realpathSync(path);
@@ -381,7 +382,10 @@ async function discoverClaude(input: DiscoverInput): Promise<Discovered> {
   for (const entry of SETTINGS_ORDER) {
     const path = entry.path(input);
     if (path === undefined) continue;
-    if (entry.scope === "managed" && isInside(input.directory, path)) {
+    if (
+      entry.scope === "managed" &&
+      isInside(canonicalSync(input.directory), canonicalSync(path))
+    ) {
       warnings.push(`managed settings path is inside the project and was ignored: ${path}`);
       continue;
     }

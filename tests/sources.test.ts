@@ -218,6 +218,26 @@ describe("discover settings", () => {
     expect(result.warnings.some((warning) => warning.includes("inside the project"))).toBe(true);
   });
 
+  test.each([
+    ["a symlinked project directory", true],
+    ["a symlinked managed path", false],
+  ])("managedSettings inside the project is ignored through %s", async (_, linkProject) => {
+    const { directory, home } = await project();
+    const link = join(await tempDir("och-link-"), "proj");
+    await symlink(directory, link);
+    const managed = join(directory, "managed.json");
+    await writeJson(managed, { hooks: { Stop: [{ hooks: [commandHook] }] } });
+    const projectDir = linkProject ? link : directory;
+    const managedPath = linkProject ? managed : join(link, "managed.json");
+    const result = await discover({
+      directory: projectDir,
+      home,
+      options: opts(projectDir, { managedSettings: managedPath }),
+    });
+    expect(result.sources.some((source) => source.scope === "managed")).toBe(false);
+    expect(result.warnings.some((warning) => warning.includes("inside the project"))).toBe(true);
+  });
+
   test("managed disableAllHooks disables managed hooks too", async () => {
     const { directory, home } = await project();
     const managed = join(await tempDir("och-managed-"), "managed.json");
