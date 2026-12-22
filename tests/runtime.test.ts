@@ -210,7 +210,7 @@ describe("HookRuntime decisions", () => {
     expect(result.decision.stopReason).toBe("halt");
   });
 
-  test("once hooks run a single time", async () => {
+  test("skill once hooks run a single time per session", async () => {
     const directory = await tempDir("och-once-");
     const runtime = new HookRuntime({
       sources: [
@@ -221,7 +221,7 @@ describe("HookRuntime decisions", () => {
               group: { hooks: [cmd("printf x >> once.txt", { once: true })] },
             },
           ],
-          { trustedByDefault: true }
+          { trustedByDefault: true, scope: "skill" }
         ),
       ],
       options: options({}, directory),
@@ -230,6 +230,35 @@ describe("HookRuntime decisions", () => {
     await runtime.run("PreToolUse", { tool_name: "Bash", tool_input: {} }, scope);
     await runtime.run("PreToolUse", { tool_name: "Bash", tool_input: {} }, scope);
     expect(await readTextFile(join(directory, "once.txt"))).toBe("x");
+    // Another session (opencode serve hosts many) gets its own first run.
+    await runtime.run("PreToolUse", { tool_name: "Bash", tool_input: {} }, { sessionID: "other" });
+    expect(await readTextFile(join(directory, "once.txt"))).toBe("xx");
+    // Forgetting a session resets its marker.
+    runtime.forgetSession(scope.sessionID);
+    await runtime.run("PreToolUse", { tool_name: "Bash", tool_input: {} }, scope);
+    expect(await readTextFile(join(directory, "once.txt"))).toBe("xxx");
+  });
+
+  test("once is ignored outside skill frontmatter, as in Claude", async () => {
+    const directory = await tempDir("och-once-settings-");
+    const runtime = new HookRuntime({
+      sources: [
+        source(
+          [
+            {
+              event: "PreToolUse",
+              group: { hooks: [cmd("printf x >> once.txt", { once: true })] },
+            },
+          ],
+          { trustedByDefault: true, scope: "user" }
+        ),
+      ],
+      options: options({}, directory),
+      host: host(directory, { home: directory }),
+    });
+    await runtime.run("PreToolUse", { tool_name: "Bash", tool_input: {} }, scope);
+    await runtime.run("PreToolUse", { tool_name: "Bash", tool_input: {} }, scope);
+    expect(await readTextFile(join(directory, "once.txt"))).toBe("xx");
   });
 
   test("onFailure block turns a crash into a block", async () => {

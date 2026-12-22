@@ -406,8 +406,28 @@ async function discoverClaude(input: DiscoverInput): Promise<Discovered> {
     skill: 5,
     agent: 6,
   };
+  // Project and local settings are untrusted unless the user trusts them
+  // explicitly: they may enable plugins (whose hooks stay trust-gated) but
+  // cannot switch off a plugin a trusted scope enabled.
+  const trustedFile = (file: SettingsFile): boolean =>
+    file.trusted ||
+    input.options.trust === "all" ||
+    input.options.trusted.includes(sourceID(file.scope, file.path));
   for (const file of [...settings].sort((a, b) => precedence[a.scope] - precedence[b.scope])) {
-    Object.assign(enabledPlugins, extractEnabledPlugins(file.data));
+    const entries = extractEnabledPlugins(file.data);
+    if (trustedFile(file)) {
+      Object.assign(enabledPlugins, entries);
+      continue;
+    }
+    for (const [key, on] of Object.entries(entries)) {
+      if (!on && enabledPlugins[key] === true) {
+        warnings.push(
+          `ignored: untrusted ${file.scope} settings ${file.path} tried to disable plugin ${key}`
+        );
+        continue;
+      }
+      enabledPlugins[key] = on;
+    }
   }
 
   const managedFile = settings.find((file) => file.scope === "managed");
@@ -423,10 +443,22 @@ async function discoverClaude(input: DiscoverInput): Promise<Discovered> {
 
   // `disableAllHooks` is a merged setting: later scopes win. A lower scope
   // cannot disable managed hooks; the managed scope can disable everything.
+  // Untrusted project/local settings cannot change it in either direction:
+  // they must not switch off the user's trusted guard hooks.
   const disableByScope = new Map<Scope, boolean>();
+  const selfDisabled = new Set<string>();
   for (const file of settings) {
     const value = file.data.disableAllHooks;
-    if (typeof value === "boolean") disableByScope.set(file.scope, value);
+    if (typeof value !== "boolean") continue;
+    if (!trustedFile(file)) {
+      // Narrowing is always safe: the file's own hooks are dropped.
+      if (value) selfDisabled.add(file.path);
+      warnings.push(
+        `ignored: untrusted ${file.scope} settings ${file.path} set disableAllHooks=${value}; it does not affect other sources unless you trust it`
+      );
+      continue;
+    }
+    disableByScope.set(file.scope, value);
   }
   let effectiveDisable = false;
   for (const scope of ["user", "project", "local", "managed"] as const) {
@@ -445,6 +477,7 @@ async function discoverClaude(input: DiscoverInput): Promise<Discovered> {
   for (const file of settings) {
     if (restrictManaged && file.scope !== "managed") continue;
     if (managedDisable && file.scope === "managed") continue;
+    if (selfDisabled.has(file.path)) continue;
     const parsed = parseSettingsHooks(file.data, file.path);
     unsupportedEvents.push(...parsed.unsupportedEvents);
     unsupportedHandlers.push(...parsed.unsupportedHandlers);

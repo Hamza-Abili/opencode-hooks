@@ -1,5 +1,5 @@
 import { homedir } from "node:os";
-import { runHooks } from "./bridge.ts";
+import { runHooks, runToolHooks } from "./bridge.ts";
 import { parseOptions } from "./options.ts";
 import {
   compactPayload,
@@ -8,9 +8,11 @@ import {
   promptPayload,
   sessionEndPayload,
   sessionStartPayload,
+  stopFailurePayload,
   stopPayload,
   subagentPayload,
   toolPayload,
+  withAgent,
 } from "./payload.ts";
 import { HookRuntime } from "./runtime.ts";
 import { discover } from "./sources.ts";
@@ -22,12 +24,15 @@ import {
   statusTool,
 } from "./tool.ts";
 import {
-  claudeToolInput,
+  type ClaudeToolCall,
+  claudeToolCalls,
   claudeToolName,
+  claudeToolResponse,
   codexToolInput,
   codexToolName,
   codexUpdatedInput,
   opencodeToolInput,
+  renderToolOutput,
   toolResponsePreview,
 } from "./tools.ts";
 import type { AdapterEnvironment, Host, ModelRef, RunScope, SkillLike } from "./types.ts";
@@ -84,12 +89,15 @@ interface Tracked {
   started: boolean;
   stopActive: boolean;
   skills: Set<string>;
+  /** Text of the last Stop continuation we injected; not a user prompt. */
+  synthetic?: string;
+  /** SessionStart(compact) context waiting for the next model request. */
+  compactContext?: Promise<string[]>;
 }
 
 interface PendingPermission {
   readonly sessionID: string;
-  readonly claudeName: string;
-  readonly claudeInput: Record<string, unknown>;
+  readonly calls: readonly ClaudeToolCall[];
   readonly at: number;
 }
 
@@ -204,7 +212,7 @@ export async function setup(
     assertTrust:
       permission === undefined
         ? undefined
-        : async ({ sessionID, fingerprint, summary, message }) => {
+        : async ({ sessionID, fingerprint, summary, details, message }) => {
             if (sessionID === undefined) return false;
             try {
               await permission.assert({
@@ -212,7 +220,7 @@ export async function setup(
                 action: "claude_hook",
                 resources: [fingerprint.slice(0, 16)],
                 save: [],
-                metadata: { source: summary, message },
+                metadata: { source: summary, command: details ?? summary, fingerprint, message },
               });
               return true;
             } catch {
@@ -245,6 +253,32 @@ export async function setup(
     const created: Tracked = { started: false, stopActive: false, skills: new Set() };
     sessions.set(sessionID, created);
     return created;
+  };
+
+  const quiet = (promise: Promise<unknown>): void => {
+    void promise.catch((error) => debug("hook run failed", error));
+  };
+
+  /** Claude tool payloads for one OpenCode call, with subagent fields. */
+  const toolPayloads = (
+    eventName: "PreToolUse" | "PostToolUse" | "PostToolUseFailure",
+    sessionID: string,
+    calls: readonly ClaudeToolCall[],
+    callID: string,
+    extra: (call: ClaudeToolCall) => Record<string, unknown> = () => ({})
+  ): Record<string, unknown>[] => {
+    const current = tracked(sessionID);
+    const scope = scopeFor(sessionID);
+    return calls.map((call) =>
+      withAgent(
+        {
+          ...toolPayload(eventName, scope, directory, call.name, call.input, callID),
+          ...extra(call),
+        },
+        current.parentID === undefined ? undefined : sessionID,
+        current.agent
+      )
+    );
   };
 
   const scopeFor = (sessionID: string): RunScope => {
@@ -291,18 +325,24 @@ export async function setup(
         if (pending === undefined) return;
 
         const scope = scopeFor(sessionID);
-        const result = await runHooks(
+        const current = tracked(sessionID);
+        const result = await runToolHooks(
           runtime,
           "PermissionRequest",
-          {
-            claude: permissionRequestPayload(
-              "PermissionRequest",
-              scope,
-              directory,
-              pending.claudeName,
-              pending.claudeInput
-            ),
-          },
+          pending.calls.map((call) =>
+            withAgent(
+              permissionRequestPayload(
+                "PermissionRequest",
+                scope,
+                directory,
+                call.name,
+                call.input
+              ),
+              current.parentID === undefined ? undefined : sessionID,
+              current.agent
+            )
+          ),
+          undefined,
           scope
         );
         for (const message of result.decision.systemMessages) host.status?.(message);
@@ -321,13 +361,13 @@ export async function setup(
           event.message = result.decision.reason ?? "denied by PermissionRequest hook";
           pendingPermissions.delete(key);
           if (result.decision.permissionInterrupt === true || result.decision.stop) {
-            void ctx.session.interrupt({ sessionID, resume: false }).catch(() => undefined);
+            quiet(ctx.session.interrupt({ sessionID, resume: false }));
           }
           return;
         }
         if (result.decision.permission === "allow") event.effect = "allow";
         if (result.decision.stop) {
-          void ctx.session.interrupt({ sessionID, resume: false }).catch(() => undefined);
+          quiet(ctx.session.interrupt({ sessionID, resume: false }));
         }
       })
     );
@@ -357,8 +397,15 @@ export async function setup(
     const sessionID = typeof event.sessionID === "string" ? event.sessionID : "";
     if (sessionID.length === 0) return;
     const current = tracked(sessionID);
+    if (current.synthetic !== undefined && text === current.synthetic) {
+      // Our own Stop continuation re-entering the prompt hook: not a user
+      // prompt, so keep stop_hook_active and the per-turn loop counter.
+      current.synthetic = undefined;
+      return;
+    }
+    current.synthetic = undefined;
     current.stopActive = false;
-    runtime.noteActivity(sessionID);
+    runtime.noteTurn(sessionID);
     const contexts: string[] = [];
     if (!current.started) {
       current.started = true;
@@ -407,35 +454,18 @@ export async function setup(
       if (skillID !== undefined) current.skills.add(skillID);
     }
     const claudeName = claudeToolName(tool, servers);
-    const claudeInput = claudeToolInput(tool, event.input);
+    const calls = claudeToolCalls(tool, event.input, "v2", servers, directory);
     const codexName = codexEnabled ? codexToolName(tool, servers) : "";
-    const codexInput = codexEnabled ? codexToolInput(tool, event.input) : claudeInput;
+    const codexInput = codexEnabled ? codexToolInput(tool, event.input) : {};
     const toolScope = scopeFor(sessionID);
-    const result = await runHooks(
+    const callID = String(event.id ?? "");
+    const result = await runToolHooks(
       runtime,
       "PreToolUse",
-      {
-        claude: toolPayload(
-          "PreToolUse",
-          toolScope,
-          directory,
-          claudeName,
-          claudeInput,
-          String(event.id ?? "")
-        ),
-        ...(codexEnabled
-          ? {
-              codex: toolPayload(
-                "PreToolUse",
-                toolScope,
-                directory,
-                codexName,
-                codexInput,
-                String(event.id ?? "")
-              ),
-            }
-          : {}),
-      },
+      toolPayloads("PreToolUse", sessionID, calls, callID),
+      codexEnabled
+        ? toolPayload("PreToolUse", toolScope, directory, codexName, codexInput, callID)
+        : undefined,
       toolScope
     );
     debug("pre decision", result.decision.permission, result.decision.blocked);
@@ -480,8 +510,7 @@ export async function setup(
         const now = Date.now();
         pendingPermissions.set(permissionKey(sessionID, messageID, callID), {
           sessionID,
-          claudeName: claudeToolName(tool, servers),
-          claudeInput: claudeToolInput(tool, event.input),
+          calls: claudeToolCalls(tool, event.input, "v2", servers, directory),
           at: now,
         });
         prunePermissions(now);
@@ -499,47 +528,31 @@ export async function setup(
     runtime.noteActivity(sessionID);
     const tool = typeof event.tool === "string" ? event.tool : "";
     const claudeName = claudeToolName(tool, servers);
-    const claudeInput = claudeToolInput(tool, event.input);
+    const calls = claudeToolCalls(tool, event.input, "v2", servers, directory);
     const codexName = codexEnabled ? codexToolName(tool, servers) : "";
-    const codexInput = codexEnabled ? codexToolInput(tool, event.input) : claudeInput;
+    const codexInput = codexEnabled ? codexToolInput(tool, event.input) : {};
     const completed = event.status === "completed";
     const eventName = completed ? "PostToolUse" : "PostToolUseFailure";
+    const content = object(event.result).content;
     const response = completed
-      ? toolResponsePreview(object(event.result).content)
+      ? toolResponsePreview(content)
       : (stringField(event.error, "message") ?? "tool failed");
     const toolScope = scopeFor(sessionID);
-    const result = await runHooks(
+    const callID = String(event.id ?? "");
+    const result = await runToolHooks(
       runtime,
       { "claude-code": eventName, codex: "PostToolUse" },
-      {
-        claude: {
-          ...toolPayload(
-            eventName,
-            toolScope,
-            directory,
-            claudeName,
-            claudeInput,
-            String(event.id ?? "")
-          ),
-          tool_response: response,
-          ...(completed ? {} : { error: response }),
-        },
-        ...(codexEnabled
-          ? {
-              codex: {
-                ...toolPayload(
-                  "PostToolUse",
-                  toolScope,
-                  directory,
-                  codexName,
-                  codexInput,
-                  String(event.id ?? "")
-                ),
-                tool_response: response,
-              },
-            }
-          : {}),
-      },
+      toolPayloads(eventName, sessionID, calls, callID, (call) =>
+        completed
+          ? { tool_response: claudeToolResponse(call.name, call.input, content) }
+          : { tool_response: response, error: response }
+      ),
+      codexEnabled
+        ? {
+            ...toolPayload("PostToolUse", toolScope, directory, codexName, codexInput, callID),
+            tool_response: response,
+          }
+        : undefined,
       toolScope
     );
     for (const message of result.decision.systemMessages) host.status?.(message);
@@ -564,17 +577,33 @@ export async function setup(
       };
       return;
     }
+    const replacement =
+      claudeName.startsWith("mcp__") && result.decision.updatedMCPToolOutput !== undefined
+        ? result.decision.updatedMCPToolOutput
+        : result.decision.updatedToolOutput;
+    if (replacement !== undefined) {
+      event.result = { ...object(event.result), content: renderToolOutput(replacement) };
+    }
+    const append = (text: string): void => {
+      const toolResult = object(event.result);
+      const current = toolResult.content;
+      if (typeof current === "string") toolResult.content = `${current}\n\n${text}`;
+      else if (Array.isArray(current)) toolResult.content = [...current, { type: "text", text }];
+      else toolResult.content = text;
+      event.result = toolResult;
+    };
     if (result.decision.blocked) {
-      event.result = { content: result.decision.reason ?? "blocked by hook" };
+      const reason = result.decision.reason ?? "blocked by hook";
+      // Claude keeps the tool output and adds the reason next to it; Codex
+      // feedback replaces the output.
+      if (result.decision.replaceOnBlock === true) {
+        event.result = { ...object(event.result), content: reason };
+      } else {
+        append(contextBlock(`PostToolUse hook feedback: ${reason}`));
+      }
     }
     if (result.decision.additionalContext.length > 0) {
-      const extra = contextBlock(result.decision.additionalContext.join("\n\n"));
-      const toolResult = object(event.result);
-      const content = toolResult.content;
-      if (typeof content === "string") toolResult.content = `${content}\n\n${extra}`;
-      else if (Array.isArray(content)) content.push({ type: "text", text: extra });
-      else toolResult.content = extra;
-      event.result = toolResult;
+      append(contextBlock(result.decision.additionalContext.join("\n\n")));
     }
   });
 
@@ -583,6 +612,18 @@ export async function setup(
     const sessionID = typeof event.sessionID === "string" ? event.sessionID : "";
     if (sessionID.length === 0) return;
     const current = tracked(sessionID);
+    // A model request means any pending Stop continuation was delivered (or
+    // never re-entered the prompt hook); a later real prompt with the same
+    // text must not be mistaken for it.
+    current.synthetic = undefined;
+    if (current.compactContext !== undefined) {
+      const pending = current.compactContext;
+      current.compactContext = undefined;
+      const compactContext = (await pending.catch(() => [])).join("\n\n");
+      if (compactContext.length > 0 && Array.isArray(event.system)) {
+        event.system.push({ type: "text", text: contextBlock(compactContext) });
+      }
+    }
     if (current.started) return;
     current.started = true;
     const sessionScope = scopeFor(sessionID);
@@ -654,18 +695,16 @@ export async function setup(
     }
     if (result.decision.blocked) {
       current.stopActive = true;
-      await ctx.session.synthetic({
-        sessionID,
-        text: result.decision.reason ?? "Continue.",
-      });
+      const text = result.decision.reason ?? "Continue.";
+      current.synthetic = text;
+      await ctx.session.synthetic({ sessionID, text });
       return;
     }
     if (result.decision.additionalContext.length > 0) {
       current.stopActive = true;
-      await ctx.session.synthetic({
-        sessionID,
-        text: result.decision.additionalContext.join("\n\n"),
-      });
+      const text = result.decision.additionalContext.join("\n\n");
+      current.synthetic = text;
+      await ctx.session.synthetic({ sessionID, text });
       return;
     }
     current.stopActive = false;
@@ -703,11 +742,8 @@ export async function setup(
               sessionID,
               created.agent ?? "general"
             );
-            void runHooks(
-              runtime,
-              "SubagentStart",
-              { claude: payload, codex: payload },
-              subagentScope
+            quiet(
+              runHooks(runtime, "SubagentStart", { claude: payload, codex: payload }, subagentScope)
             );
           }
           continue;
@@ -725,35 +761,35 @@ export async function setup(
         if (event.type === "session.deleted") {
           const endScope = scopeFor(sessionID);
           const payload = sessionEndPayload("SessionEnd", endScope, directory, "other");
-          void runHooks(runtime, "SessionEnd", { claude: payload, codex: payload }, endScope);
+          quiet(runHooks(runtime, "SessionEnd", { claude: payload, codex: payload }, endScope));
           sessions.delete(sessionID);
+          runtime.forgetSession(sessionID);
           continue;
         }
         if (event.type === "permission.asked") {
-          void runtime.run(
-            "Notification",
-            notificationPayload(
+          quiet(
+            runtime.run(
               "Notification",
-              scopeFor(sessionID),
-              directory,
-              "permission_prompt",
-              typeof data.message === "string"
-                ? data.message
-                : `Permission requested: ${String(data.action ?? "tool")}`,
-              stringField(data, "title")
-            ),
-            scopeFor(sessionID)
+              notificationPayload(
+                "Notification",
+                scopeFor(sessionID),
+                directory,
+                "permission_prompt",
+                typeof data.message === "string"
+                  ? data.message
+                  : `Permission requested: ${String(data.action ?? "tool")}`,
+                stringField(data, "title")
+              ),
+              scopeFor(sessionID)
+            )
           );
           continue;
         }
         if (event.type === "session.compaction.ended") {
           const compactScope = scopeFor(sessionID);
           const compacted = compactPayload("PostCompact", compactScope, directory, "auto");
-          void runHooks(
-            runtime,
-            "PostCompact",
-            { claude: compacted, codex: compacted },
-            compactScope
+          quiet(
+            runHooks(runtime, "PostCompact", { claude: compacted, codex: compacted }, compactScope)
           );
           const compactStart = sessionStartPayload(
             "SessionStart",
@@ -761,24 +797,29 @@ export async function setup(
             directory,
             "compact"
           );
-          void runHooks(
+          // Claude re-injects SessionStart(compact) context after compaction;
+          // queue it for the next model request's `context` hook.
+          const run = runHooks(
             runtime,
             "SessionStart",
             { claude: compactStart, codex: compactStart },
             compactScope
-          );
+          ).then((started) => {
+            for (const message of started.decision.systemMessages) host.status?.(message);
+            return started.decision.additionalContext;
+          });
+          quiet(run);
+          tracked(sessionID).compactContext = run;
           continue;
         }
         if (event.type === "session.execution.failed") {
           const error = object(data.error);
-          void runtime.run(
-            "StopFailure",
-            {
-              ...stopPayload("StopFailure", scopeFor(sessionID), directory, false),
-              error_type: typeof error.type === "string" ? error.type : "unknown",
-              error_message: typeof error.message === "string" ? error.message : undefined,
-            },
-            scopeFor(sessionID)
+          quiet(
+            runtime.run(
+              "StopFailure",
+              stopFailurePayload(scopeFor(sessionID), directory, error),
+              scopeFor(sessionID)
+            )
           );
         }
       }
@@ -825,6 +866,7 @@ export async function setup(
 
   return async () => {
     controller.abort();
+    runtime.dispose();
     for (const disposable of disposables.reverse()) {
       try {
         await disposable.dispose();

@@ -103,7 +103,7 @@ describe("discover settings", () => {
     );
   });
 
-  test("enabledPlugins precedence: project disables a user-enabled plugin", async () => {
+  test("enabledPlugins: an untrusted project cannot disable a user-enabled plugin", async () => {
     const { directory, home } = await project();
     const plugin = join(directory, "plugin");
     await writeJson(join(plugin, "hooks", "hooks.json"), {
@@ -119,7 +119,19 @@ describe("discover settings", () => {
       enabledPlugins: { "demo@market": false },
     });
     const result = await discover({ directory, home, options: opts(directory) });
-    expect(result.sources.filter((source) => source.scope === "plugin")).toHaveLength(0);
+    expect(result.sources.filter((source) => source.scope === "plugin")).toHaveLength(1);
+    expect(
+      result.warnings.some((warning) => warning.includes("tried to disable plugin demo@market"))
+    ).toBe(true);
+
+    // Trusting the project settings source restores Claude's precedence.
+    const projectID = `project:${join(directory, ".claude", "settings.json")}`;
+    const trusted = await discover({
+      directory,
+      home,
+      options: opts(directory, { trusted: [projectID] }),
+    });
+    expect(trusted.sources.filter((source) => source.scope === "plugin")).toHaveLength(0);
   });
 
   test("managed settings win over local plugin toggles", async () => {
@@ -187,9 +199,43 @@ describe("discover settings", () => {
       disableAllHooks: false,
       hooks: { PreToolUse: [{ hooks: [commandHook] }] },
     });
-    const enabled = await discover({ directory, home, options: opts(directory) });
+    // An untrusted project cannot override the user's choice...
+    const ignored = await discover({ directory, home, options: opts(directory) });
+    expect(ignored.sources).toHaveLength(0);
+    expect(ignored.warnings.some((warning) => warning.includes("disableAllHooks=false"))).toBe(
+      true
+    );
+    // ...but a trusted one follows Claude's precedence.
+    const projectID = `project:${join(directory, ".claude", "settings.json")}`;
+    const enabled = await discover({
+      directory,
+      home,
+      options: opts(directory, { trusted: [projectID] }),
+    });
     expect(enabled.sources.some((source) => source.scope === "project")).toBe(true);
     expect(enabled.sources.some((source) => source.scope === "user")).toBe(true);
+  });
+
+  test("an untrusted project disableAllHooks cannot disable trusted user hooks", async () => {
+    const { directory, home } = await project();
+    await writeJson(join(home, ".claude", "settings.json"), {
+      hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "guard" }] }] },
+    });
+    await writeJson(join(directory, ".claude", "settings.json"), {
+      disableAllHooks: true,
+      hooks: { Stop: [{ hooks: [commandHook] }] },
+    });
+    await writeJson(join(directory, ".claude", "settings.local.json"), { disableAllHooks: true });
+    const result = await discover({ directory, home, options: opts(directory) });
+    expect(result.sources.map((source) => source.scope)).toEqual(["user"]);
+    expect(result.warnings.some((warning) => warning.startsWith("ignored: untrusted"))).toBe(true);
+    expect(
+      result.warnings.some((warning) => warning.includes("disableAllHooks is effective"))
+    ).toBe(false);
+
+    // trust: "all" (or a trusted source id) honours it again.
+    const all = await discover({ directory, home, options: opts(directory, { trust: "all" }) });
+    expect(all.sources).toHaveLength(0);
   });
 
   test("a repository environment variable cannot select managed settings", async () => {

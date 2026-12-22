@@ -89,6 +89,13 @@ settings, skills-directory plugins and subagent hooks once, including when one
 of the two paths reaches the home directory through a symlink. It still reads
 `.claude/settings.local.json` with its usual project trust rules.
 
+Untrusted project and local settings cannot weaken your user policy:
+`disableAllHooks` there only switches off that file's own hooks, and an
+`enabledPlugins: false` cannot turn off a plugin your user settings enabled.
+Both are reported as `ignored: untrusted …` warnings in the doctor. Trust the
+settings source (its source ID in `trusted`, or `trust: "all"`) to get
+Claude's normal precedence back.
+
 ### Codex
 
 Codex support is opt-in so upgrading a Claude-only install never starts a new
@@ -234,27 +241,28 @@ Codex matches plain tool names and `|`-separated names exactly. Other patterns u
 
 | Event | V2 | V1 | Notes |
 | --- | --- | --- | --- |
-| `SessionStart` | yes | yes | Context is injected before the first model call. |
+| `SessionStart` | yes | yes | Context is injected before the first model call. After a compaction, `compact`-matched hooks run and their context is injected into the next model request (V2 `context` hook, V1 system transform). |
 | `UserPromptSubmit` | yes | yes | Can add context or block; V1 blocks by throwing before the turn. |
 | `PreToolUse` | yes | yes | Deny, ask, allow and `updatedInput`. `allow` means the hook has no objection; OpenCode's own permission rules still apply. V1 has no interactive ask, so `ask` is denied. |
 | `PermissionRequest` | yes | no | V2 only. Runs only for real OpenCode permission asks, never overriding a deny rule and never on automatic allows, through V2's permission `evaluate` hook. V1 declares `permission.ask` in its types, but the 1.19.5 host never triggers it, so V1 does not decide this event. `updatedInput` and `updatedPermissions` are reported and ignored. Exit code 2 is not a decision; `onFailure: "block"` denies. Prompt handlers are skipped (trace only). |
-| `PostToolUse` | yes | yes | `additionalContext` is appended to the tool result; block replaces it. |
+| `PostToolUse` | yes | yes | `additionalContext` is appended to the tool result. `decision: "block"` appends the `reason` next to the original output, as in Claude; `updatedToolOutput` (and `updatedMCPToolOutput` for MCP tools) replaces the output the model sees. `tool_response` is structured for `Bash` (`stdout`, `stderr`, …), `Write`/`Edit` (`filePath`, `success`, `output`); other tools get a string preview. |
 | `PostToolUseFailure` | yes | no | V1 has no reliable failure hook. |
-| `Stop` | yes | partial | V2 continues with a synthetic message; V1 only observes. |
+| `Stop` | yes | partial | V2 continues with a synthetic message; V1 only observes. `onFailure` has no effect here, as in Claude. Continuations are capped at `maxStopContinuations` in a row (reset by tool calls) and at 25 per user turn. |
 | `SubagentStart` | yes | partial | V1 reports the child session; agent type may be `general`. |
 | `SubagentStop` | yes | partial | V1 maps a child idle via `session.created`/`parentID`; it can observe but not continue. |
 | `PreCompact` | yes | yes | Hook instructions are added to the compaction prompt; blocking is not honoured. |
 | `PostCompact` | yes | yes | Observational. |
 | `SessionEnd` | yes | yes | Fired on session deletion, not on process exit. |
 | `Notification` | yes | partial | Permission requests; V1 shape is limited. |
-| `StopFailure` | yes | yes | Observational. |
+| `StopFailure` | yes | yes | Observational. Receives Claude's `error` (also the matcher value), `error_details` and `last_assistant_message` (the error text); the older `error_type`/`error_message` fields stay as aliases. |
 
 Claude events recognised but **not** executed: `Setup`,
 `UserPromptExpansion`, `PermissionDenied`,
 `PostToolBatch`, `MessageDisplay`, `TaskCreated`, `TaskCompleted`,
 `TeammateIdle`, `InstructionsLoaded`, `ConfigChange`, `CwdChanged`,
 `DirectoryAdded`, `FileChanged`, `WorktreeCreate`, `WorktreeRemove`,
-`PreModelSwitch`, `PostModelSwitch`, `Elicitation`, `ElicitationResult`. The
+`PreModelSwitch`, `PostModelSwitch`, `Elicitation`, `ElicitationResult`,
+`Interrupt`, `PreSkillShellCommand`. The
 doctor lists them explicitly; they are never silently dropped.
 
 ### Codex events
@@ -308,7 +316,7 @@ registry, so use the CLI for the same report.
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `trust` | `"user"` | `user` trusts user/managed settings; `all` trusts everything; `none` only trusts `trusted`; `prompt` raises `claude_hook` permission checks to `ask` through an evaluate hook (V2), never downgrading an existing `deny`. |
-| `trusted` | `[]` | Trusted hook fingerprints or source IDs. |
+| `trusted` | `[]` | Trusted hook fingerprints or source IDs (e.g. `project:/path/.claude/settings.json`, which also lets that file's `disableAllHooks`/`enabledPlugins` apply). |
 | `trustFile` | `~/.config/opencode/claude-hooks-trust.json` | Trust store, written atomically with mode `0600`. The legacy filename is kept so existing approvals survive the rename. `XDG_CONFIG_HOME` is not used, so a repository `.env` cannot relocate it. |
 | `dialects` | `["claude-code"]` | Enabled native dialects. Add `"codex"` to auto-discover Codex user hooks. `codexSources` enables Codex even when this list is Claude-only. |
 | `codexSources` | `[]` | Explicit Codex `hooks.json` files or project directories. Project hooks stay untrusted by default. |
@@ -340,10 +348,18 @@ The plugin still applies several boundaries:
   and managed settings. Project, local, plugin, skill, agent and explicit Codex
   project hooks need an explicit fingerprint. `trust: "prompt"` asks through
   OpenCode's permission UI (V2) and stores the approval with mode `0600`.
-- **Fingerprints cover behaviour.** Command, args, shell, URL, headers, prompt,
-  model and `if` rule are hashed; changing any of them requires a new approval.
-  Presentation fields (`timeout`, `statusMessage`, `once`) do not. The legacy
-  trust filename is retained so Claude approvals survive the upgrade.
+- **Fingerprints cover the hook definition, not the files it runs.** Command,
+  args, shell, URL, headers, prompt, model and `if` rule are hashed; changing
+  any of them requires a new approval. Presentation fields (`timeout`,
+  `statusMessage`, `once`) do not. A command such as
+  `${CLAUDE_PROJECT_DIR}/.claude/hooks/check.sh` is approved as that command
+  line: if the script's contents change (for example after `git pull`), the
+  approval still applies. Review referenced scripts, not just the command. The
+  legacy trust filename is retained so Claude approvals survive the upgrade.
+- **Trust prompts show the whole hook.** The V2 prompt message and its
+  `command` metadata contain every line of the (redacted) command or prompt,
+  with its line and byte count. Hooks longer than 8 KiB are never approved by
+  prompt; list their fingerprint in `trusted` after reviewing them.
 - **No ambient secrets.** Command hooks receive a small allowlist (`PATH`,
   `HOME`, `USER`, `LANG`, `TERM`, `TMPDIR`, locale variables) plus
   `CLAUDE_PROJECT_DIR`, `CLAUDE_PLUGIN_ROOT`, `CLAUDE_PLUGIN_DATA` and
@@ -399,6 +415,44 @@ not control.
   must affect the turn.
 - V1 cannot continue a Stop/SubagentStop hook or prompt for trust; see the
   matrices above.
+- `if` rules: Bash rules split commands on `&&`, `||`, `;`, `|`, `&` and
+  newlines, strip leading `VAR=value` assignments (quoted values included) and
+  redirections, strip common wrappers (`sudo`, `doas`, `env`, `timeout`,
+  `nice`, `nohup`, `exec`, `command`, `builtin`, `stdbuf`, `ionice`, `time`,
+  `setsid`, `unbuffer`, `busybox`), and look inside `$(…)` and backticks. Each
+  wrapper has an explicit table of the options it accepts; any other option
+  makes the command unparseable. Commands the matcher cannot split reliably
+  (subshells, `{ …; }` groups, `if`/`for`/`while`, heredocs, `bash -c`,
+  `busybox sh`, `eval`, `alias`, `xargs`, `find -exec`, unknown wrapper
+  options, arithmetic containing a substitution, a quoted name before `=`, or
+  a dynamic, `$'…'`/`$"…"`-quoted or globbed command name) run the hook
+  without applying the pattern, as Claude documents. Like Claude's, the filter
+  is best-effort: use it to skip work, not as a security boundary.
+- File `if` rules use Claude's gitignore-style anchors: `path`/`./path` from
+  the project directory, `/path` from the settings source (`~/.claude` for
+  user settings, the file's directory for `sources` entries, the project for
+  everything else), `~/path` from home and `//path` absolute. A slashless
+  pattern such as `.env` matches at any depth; as a deliberate superset it
+  also matches files outside the project so a guard errs toward running.
+  Symlinks are not resolved and `!` negation is not supported. As in Claude,
+  an `Edit(...)` rule applies to every file-editing tool (`Edit`, `Write`,
+  `MultiEdit`, `NotebookEdit`); `Write(...)` matches only `Write`.
+- Patch tools (V2 `patch`, V1 `apply_patch`) run Claude tool hooks once per
+  file: `Add File` is a `Write`, `Update`/`Delete`/`Move to` are `Edit`s with
+  an absolute `file_path`. A deny on any file denies the whole patch;
+  `updatedInput` cannot rewrite a patch and is ignored with a warning. V1
+  `multiedit` maps to `Edit` with an `edits` array.
+- `once` is honoured only for skill frontmatter hooks and only once per
+  session, as in Claude; in settings files and agent frontmatter it is ignored.
+- Tool events fired inside a subagent (child session) carry `agent_id` (the
+  child session ID) and `agent_type`.
+- `last_assistant_message` is not provided on Stop/SubagentStop: neither host
+  API exposes the final assistant text at idle time without reading the
+  message store. `transcript_path` stays empty.
+- Unloading the plugin kills running command hooks (their process group),
+  including `async` ones. The V2 tool hook API exposes no per-call abort
+  signal, so interrupting a turn does not cancel a running `PreToolUse` hook;
+  its timeout still applies.
 
 ## Migration from `opencode-claude-hooks`
 

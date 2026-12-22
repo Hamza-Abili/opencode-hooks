@@ -1,6 +1,17 @@
-import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { mkdir, open, readFile, rename, stat, unlink } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import type { HookHandler, HookSource, Host, Options } from "./types.ts";
-import { firstLine, readJsonFile, redact, sha256, writeFileAtomic } from "./util.ts";
+import { firstLine, redact, sha256, writeFileAtomic } from "./util.ts";
+
+/**
+ * Prompt approval is refused for hooks whose full text is longer than this:
+ * the user must be able to see everything they approve. Longer hooks can
+ * still be trusted by listing their fingerprint in `options.trusted`.
+ */
+export const MAX_PROMPT_DETAIL_BYTES = 8192;
+const LOCK_TIMEOUT_MS = 5000;
+const LOCK_STALE_MS = 30_000;
 
 interface TrustEntry {
   readonly source: string;
@@ -69,12 +80,41 @@ export function hookFingerprint(
   );
 }
 
+/** First line of `text`, with an explicit marker when anything was left out. */
+function summaryLine(text: string): string {
+  const lines = text.split(/\r?\n/);
+  const head = firstLine(text);
+  const more = lines.length - 1;
+  const cut = head.length < (lines[0] ?? "").length;
+  if (more === 0 && !cut) return head;
+  const bytes = Buffer.byteLength(text, "utf8");
+  return `${head} … (${more > 0 ? `+${more} more line${more === 1 ? "" : "s"}, ` : ""}${bytes} bytes total)`;
+}
+
+function commandText(handler: Extract<HookHandler, { type: "command" }>): string {
+  if (handler.args === undefined) return handler.command;
+  return [handler.command, ...handler.args.map((arg) => JSON.stringify(arg))].join(" ");
+}
+
+/**
+ * Full, redacted hook text for approval UIs: every line of the command (with
+ * exec-form arguments quoted), the full prompt, or the HTTP target.
+ */
+export function hookDetails(handler: HookHandler): string {
+  switch (handler.type) {
+    case "command":
+      return redact(commandText(handler));
+    case "prompt":
+      return redact(handler.prompt);
+    default:
+      return hookSummary(handler);
+  }
+}
+
 export function hookSummary(handler: HookHandler): string {
   switch (handler.type) {
-    case "command": {
-      const args = handler.args === undefined ? "" : ` ${handler.args.join(" ")}`;
-      return firstLine(redact(`${handler.command}${args}`));
-    }
+    case "command":
+      return summaryLine(redact(commandText(handler)));
     case "http": {
       try {
         const url = new URL(handler.url);
@@ -86,7 +126,7 @@ export function hookSummary(handler: HookHandler): string {
       }
     }
     case "prompt":
-      return `prompt hook: ${firstLine(redact(handler.prompt))}`;
+      return `prompt hook: ${summaryLine(redact(handler.prompt))}`;
     default:
       return `${handler.type} hook (${handler.reason})`;
   }
@@ -96,10 +136,94 @@ export function defaultTrustFile(home: string): string {
   return join(home, ".config", "opencode", "claude-hooks-trust.json");
 }
 
+function parseStore(raw: unknown): TrustStore | undefined {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const record = raw as { version?: unknown; fingerprints?: unknown };
+  if (
+    record.version !== 1 ||
+    typeof record.fingerprints !== "object" ||
+    record.fingerprints === null ||
+    Array.isArray(record.fingerprints)
+  ) {
+    return undefined;
+  }
+  return { version: 1, fingerprints: record.fingerprints as Record<string, TrustEntry> };
+}
+
+type StoreRead = { kind: "ok"; store: TrustStore } | { kind: "missing" } | { kind: "corrupt" };
+
+async function readStore(path: string): Promise<StoreRead> {
+  let text: string;
+  try {
+    text = await readFile(path, "utf8");
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT"
+      ? { kind: "missing" }
+      : { kind: "corrupt" };
+  }
+  try {
+    const store = parseStore(JSON.parse(text));
+    return store === undefined ? { kind: "corrupt" } : { kind: "ok", store };
+  } catch {
+    return { kind: "corrupt" };
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
+}
+
+async function lockState(lock: string): Promise<{ mtimeMs: number; owner: string } | undefined> {
+  try {
+    const info = await stat(lock);
+    const owner = await readFile(lock, "utf8");
+    return { mtimeMs: info.mtimeMs, owner };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Advisory lock file shared by every OpenCode instance using the store. */
+async function withLock<T>(path: string, run: () => Promise<T>): Promise<T> {
+  const lock = `${path}.lock`;
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  for (;;) {
+    try {
+      const handle = await open(lock, "wx", 0o600);
+      await handle.writeFile(`${process.pid} ${randomUUID()}\n`);
+      await handle.close();
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      const seen = await lockState(lock);
+      if (seen !== undefined && Date.now() - seen.mtimeMs > LOCK_STALE_MS) {
+        // Take over a stale lock only if nobody refreshed or replaced it
+        // since we looked; otherwise another waiter already won.
+        const again = await lockState(lock);
+        if (again !== undefined && again.mtimeMs === seen.mtimeMs && again.owner === seen.owner) {
+          await unlink(lock).catch(() => undefined);
+        }
+        continue;
+      }
+      if (Date.now() > deadline) throw new Error(`trust store is locked (${lock})`);
+      await sleep(25 + Math.floor(Math.random() * 50));
+    }
+  }
+  try {
+    return await run();
+  } finally {
+    await unlink(lock).catch(() => undefined);
+  }
+}
+
 export class TrustManager {
   private store: TrustStore | undefined;
   private readonly path: string;
   private saving: Promise<void> = Promise.resolve();
+  /** Approvals whose save failed; kept in memory so this process never re-prompts. */
+  private readonly unsaved: Record<string, TrustEntry> = {};
+  private readonly inflight = new Map<string, Promise<boolean>>();
 
   constructor(
     private readonly options: Options,
@@ -139,30 +263,22 @@ export class TrustManager {
     return this.isStored(source, handler, event, matcher) ? "trusted" : "untrusted";
   }
 
-  private async load(): Promise<TrustStore> {
-    if (this.store !== undefined) return this.store;
-    const raw = await readJsonFile<unknown>(this.path);
-    if (raw !== null && typeof raw === "object" && !Array.isArray(raw)) {
-      const record = raw as { version?: unknown; fingerprints?: unknown };
-      if (
-        record.version === 1 &&
-        typeof record.fingerprints === "object" &&
-        record.fingerprints !== null
-      ) {
-        this.store = {
-          version: 1,
-          fingerprints: record.fingerprints as Record<string, TrustEntry>,
-        };
-        return this.store;
-      }
+  /** Re-read the store from disk; a missing or corrupt file reads as empty. */
+  private async refresh(): Promise<TrustStore> {
+    const read = await readStore(this.path);
+    if (read.kind === "corrupt") {
+      this.host.status?.(
+        `trust store ${this.path} is unreadable or invalid; it is treated as empty and will be backed up before the next approval`
+      );
     }
-    this.store = EMPTY_STORE;
+    const disk = read.kind === "ok" ? read.store.fingerprints : {};
+    this.store = { version: 1, fingerprints: { ...disk, ...this.unsaved } };
     return this.store;
   }
 
-  private async save(store: TrustStore): Promise<void> {
-    this.store = store;
-    await writeFileAtomic(this.path, `${JSON.stringify(store, null, 2)}\n`);
+  private async load(): Promise<TrustStore> {
+    if (this.store !== undefined) return this.store;
+    return await this.refresh();
   }
 
   async isTrusted(
@@ -176,13 +292,50 @@ export class TrustManager {
     if (this.options.trust !== "prompt" || this.host.assertTrust === undefined) return false;
 
     const fingerprint = hookFingerprint(source, handler, event, matcher);
+    // One prompt per hook, however many tool calls are waiting on it.
+    const pending = this.inflight.get(fingerprint);
+    if (pending !== undefined) return await pending;
+    const prompt = this.prompt(source, handler, event, matcher, fingerprint, sessionID);
+    this.inflight.set(fingerprint, prompt);
+    try {
+      return await prompt;
+    } finally {
+      this.inflight.delete(fingerprint);
+    }
+  }
+
+  private async prompt(
+    source: HookSource,
+    handler: HookHandler,
+    event: string,
+    matcher: string | undefined,
+    fingerprint: string,
+    sessionID?: string
+  ): Promise<boolean> {
+    // Another OpenCode instance may have approved it since we last read.
+    await this.refresh().catch(() => undefined);
+    if (this.state(source, handler, event, matcher) === "trusted") return true;
+    const assertTrust = this.host.assertTrust;
+    if (assertTrust === undefined) return false;
+
+    const details = hookDetails(handler);
+    const bytes = Buffer.byteLength(details, "utf8");
+    if (bytes > MAX_PROMPT_DETAIL_BYTES) {
+      this.host.status?.(
+        `hook from ${source.label} is ${bytes} bytes, too long to show in a trust prompt; review it and add fingerprint ${fingerprint} to options.trusted`
+      );
+      return false;
+    }
+    const lines = details.split(/\r?\n/).length;
     const dialect = source.dialect === "codex" ? "Codex" : "Claude Code";
-    const ok = await this.host.assertTrust({
+    const kind = handler.type === "command" ? "command" : handler.type;
+    const ok = await assertTrust({
       sessionID,
       fingerprint,
       source: source.id,
       summary: hookSummary(handler),
-      message: `${dialect} hook from ${source.label} wants to run:\n${hookSummary(handler)}\n\nTrust only hooks you have reviewed.`,
+      details,
+      message: `${dialect} ${event} hook from ${source.label} (${source.path}) wants to run this ${kind} (${lines} line${lines === 1 ? "" : "s"}, ${bytes} bytes):\n\n${details}\n\nApproval covers this exact text, not the contents of files it runs. Trust only hooks you have reviewed.`,
     });
     if (!ok) return false;
     await this.approve(fingerprint, {
@@ -195,19 +348,38 @@ export class TrustManager {
   }
 
   private async approve(fingerprint: string, entry: TrustEntry): Promise<void> {
+    // Remember the approval in memory first so this process never re-prompts,
+    // even if persisting it fails.
+    const memory = this.store ?? EMPTY_STORE;
+    this.store = { version: 1, fingerprints: { ...memory.fingerprints, [fingerprint]: entry } };
     this.saving = this.saving
       .catch(() => undefined)
-      .then(async () => {
-        await this.load();
-        const store = this.store ?? EMPTY_STORE;
-        await this.save({
-          version: 1,
-          fingerprints: { ...store.fingerprints, [fingerprint]: entry },
-        });
-      });
+      .then(() =>
+        withLock(this.path, async () => {
+          // Re-read under the lock and merge, so approvals made by another
+          // OpenCode instance are never lost.
+          const read = await readStore(this.path);
+          if (read.kind === "corrupt") {
+            const backup = `${this.path}.corrupt-${Date.now()}`;
+            await rename(this.path, backup);
+            this.host.status?.(`trust store was invalid; kept a backup at ${backup}`);
+          }
+          // Only the new approval is added on top of what is on disk, so an
+          // entry another process (or the user) removed is not resurrected.
+          const disk = read.kind === "ok" ? read.store.fingerprints : {};
+          const merged: TrustStore = {
+            version: 1,
+            fingerprints: { ...disk, [fingerprint]: entry },
+          };
+          await writeFileAtomic(this.path, `${JSON.stringify(merged, null, 2)}\n`);
+          delete this.unsaved[fingerprint];
+          this.store = { version: 1, fingerprints: { ...merged.fingerprints, ...this.unsaved } };
+        })
+      );
     try {
       await this.saving;
     } catch (error) {
+      this.unsaved[fingerprint] = entry;
       this.host.status?.(
         `could not persist trust decision: ${error instanceof Error ? error.message : String(error)}`
       );

@@ -1,5 +1,105 @@
 # Changelog
 
+## 0.4.0
+
+Security and Claude-fidelity release from a full audit. Several fixes change
+behaviour; read the "Behaviour changes" list before upgrading.
+
+Security / correctness:
+
+- `if` Bash rules now fail toward running the hook. A quote-aware lexer splits
+  `&&`, `||`, `;`, `|`, `&` and newlines, ignores comments, strips leading
+  assignments (including quoted values such as `FOO="bar"`) and redirections,
+  strips wrappers (`sudo -u X`, `env -i`, `timeout -s SIG N`, `nice`, `nohup`,
+  `exec`, `command`, `builtin`, `stdbuf`, `ionice`, `doas`, `time`, `setsid`,
+  `unbuffer`, `busybox`, `!`) using an explicit per-wrapper table of accepted
+  options, and checks `$(…)`/backtick bodies. Subshells, `{ …; }` groups,
+  control flow, heredocs, `bash -c`, `busybox sh`, `eval`, `alias`, `xargs`,
+  `find -exec`, any wrapper option not in its table, arithmetic containing a
+  substitution, quoted names before `=`, and dynamic, `$'…'`/`$"…"`-quoted
+  or globbed command names run the hook, as Claude documents. Escaped or
+  quoted command names (`\rm`, `'rm'`) are unquoted and matched. Previously
+  `(rm -rf x)`, `sudo -u root rm`, `bash -c 'rm …'`, `\rm` and similar
+  skipped a `Bash(rm *)` guard. Per the Claude table, `Bash(rm *)` no longer
+  runs on `echo $(date)`.
+- `if` file rules follow Claude's gitignore-style anchors against the absolute
+  paths OpenCode passes: `path`/`./path` from the project, `/path` from the
+  settings source, `~/path` from home, `//path` absolute. `Edit(.env)`,
+  `Edit(./.env)` and `Edit(src/**)` now match `/project/.env` and
+  `/project/src/a.ts`. File-tool inputs without a path run the hook. As in
+  Claude, `Edit(...)` rules also apply to `Write`, `MultiEdit` and
+  `NotebookEdit`.
+- Patch tools reach `Edit|Write` hooks: V2 `patch` and V1 `apply_patch` run
+  tool hooks once per patched file (`Write` for added files, `Edit` for
+  updates, deletes and move targets, with an absolute `file_path`); a deny on
+  any file denies the patch. Patch markers are matched on the trimmed line,
+  as OpenCode does, so an indented header cannot hide a file. V1 `multiedit`
+  maps to `Edit` (and to Codex `apply_patch`).
+- An untrusted project or local settings file can no longer weaken user
+  policy: its `disableAllHooks` only drops its own hooks, and its
+  `enabledPlugins: false` cannot disable a plugin a trusted scope enabled.
+  Both are reported as `ignored: untrusted …` warnings. Trusting the source
+  (source ID in `trusted`, or `trust: "all"`) restores Claude's precedence.
+- Trust prompts show the whole hook: the message and new `command` metadata
+  carry every line of the redacted command or prompt with line and byte
+  counts, and summaries mark hidden lines (`… (+3 more lines, 412 bytes
+  total)`). Hooks over 8 KiB are refused in prompt mode (trust them by
+  fingerprint). Concurrent tool calls share a single prompt per hook.
+- Trust store: each approval is merged onto a fresh read of the file under an
+  advisory lock, so concurrent OpenCode instances no longer lose approvals and
+  an entry removed from the file is not resurrected; an approval made
+  elsewhere is picked up before prompting. A stale lock (over 30 s) is taken
+  over only if it has not changed since it was inspected. A corrupt store is
+  kept as `*.corrupt-<timestamp>` instead of being overwritten. The store
+  directory is created on first approval.
+- Stop/SubagentStop: `onFailure: "block"` has no effect, as in Claude, so a
+  broken Stop hook no longer forces continuations. A new hard cap of 25
+  continuations per user turn backs up `maxStopContinuations` (which resets on
+  tool calls). Exit 2 with blank stdout and a "No such file"/"can't open"
+  stderr is a missing script, not a block, on Stop, SubagentStop and plugin
+  UserPromptSubmit. On V2, our own Stop continuation re-entering the prompt
+  hook no longer resets `stop_hook_active` or runs UserPromptSubmit.
+- Unloading the plugin kills running command hooks (process group), sync and
+  async.
+
+Claude fidelity:
+
+- PostToolUse `decision: "block"` appends the reason next to the original
+  output instead of replacing it (Codex keeps replacement semantics).
+  `updatedToolOutput` and `updatedMCPToolOutput` replace the output the model
+  sees, on V1 and V2.
+- SessionStart(`compact`) context is now injected into the next model request
+  after a compaction (V2 `context` hook, V1 system transform).
+- StopFailure sends `error` (Claude's error-type values, also the matcher
+  value), `error_details` and `last_assistant_message`; `error_type` and
+  `error_message` remain as aliases.
+- PostToolUse `tool_response` is structured for `Bash`
+  (`stdout`/`stderr`/`interrupted`/`isImage`) and `Write`/`Edit`
+  (`filePath`/`success`/`output`); other tools still get a string preview.
+- Tool events inside a subagent carry `agent_id` and `agent_type`.
+- `once` is honoured only for skill frontmatter hooks, once per session.
+- `Interrupt` and `PreSkillShellCommand` are listed as recognised but
+  unsupported events instead of "unknown".
+- Fire-and-forget hook runs on V2 lifecycle events are now caught.
+
+Behaviour changes:
+
+- PostToolUse block no longer hides the tool output.
+- `once` in settings files and agent frontmatter is ignored; skill `once` is
+  per session.
+- `tool_response` for Bash/Write/Edit is an object, not a string.
+- `if` rules: some hooks now run more often (unparseable commands, file tools
+  without a path, slashless patterns on files outside the project) and
+  `Bash(rm *)` no longer runs on unrelated `$(…)` commands.
+- Untrusted project `disableAllHooks`/`enabledPlugins: false` no longer
+  affect user hooks or user-enabled plugins.
+
+Documented limits: `last_assistant_message` on Stop and `transcript_path` are
+still not provided; the V2 tool hook exposes no per-call abort signal, so an
+interrupted turn does not cancel a running PreToolUse hook (its timeout
+applies); `if` path rules do not resolve symlinks or support `!` negation;
+approval covers the command text, not the scripts it runs.
+
 ## 0.3.3
 
 Symlink containment hardening for hook paths.

@@ -127,3 +127,70 @@ export function sessionEndPayload(
 ): Record<string, unknown> {
   return { ...basePayload(event, scope, cwd), reason };
 }
+
+/**
+ * Claude adds `agent_id` and `agent_type` to the common fields when an event
+ * fires inside a subagent. OpenCode runs subagents as child sessions, so the
+ * child session ID is the agent ID.
+ */
+export function withAgent(
+  payload: Record<string, unknown>,
+  agentID: string | undefined,
+  agentType: string | undefined
+): Record<string, unknown> {
+  if (agentID === undefined) return payload;
+  return { ...payload, agent_id: agentID, agent_type: agentType ?? "general" };
+}
+
+/** OpenCode error type/name → Claude StopFailure `error` matcher value. */
+export function stopFailureType(error: Record<string, unknown>): string {
+  const raw = `${typeof error.type === "string" ? error.type : ""} ${
+    typeof error.name === "string" ? error.name : ""
+  }`.toLowerCase();
+  const data =
+    typeof error.data === "object" && error.data !== null
+      ? (error.data as Record<string, unknown>)
+      : {};
+  const status =
+    typeof error.status === "number"
+      ? error.status
+      : typeof data.statusCode === "number"
+        ? data.statusCode
+        : undefined;
+  if (status === 429 || raw.includes("rate")) return "rate_limit";
+  if (raw.includes("auth") || status === 401 || status === 403) return "authentication_failed";
+  if (raw.includes("outputlength") || raw.includes("output-length") || raw.includes("length")) {
+    return "max_output_tokens";
+  }
+  if (raw.includes("model") && raw.includes("not")) return "model_not_found";
+  if (status !== undefined && status >= 500) return "server_error";
+  if (status !== undefined && status >= 400) return "invalid_request";
+  return "unknown";
+}
+
+export function stopFailurePayload(
+  scope: RunScope,
+  cwd: string,
+  error: Record<string, unknown>
+): Record<string, unknown> {
+  const message = typeof error.message === "string" ? error.message : undefined;
+  const nested =
+    typeof error.data === "object" && error.data !== null
+      ? (error.data as Record<string, unknown>).message
+      : undefined;
+  const details = message ?? (typeof nested === "string" ? nested : undefined);
+  const rawType =
+    typeof error.type === "string"
+      ? error.type
+      : typeof error.name === "string"
+        ? error.name
+        : "unknown";
+  return {
+    ...basePayload("StopFailure", scope, cwd),
+    error: stopFailureType(error),
+    ...(details === undefined ? {} : { error_details: details, last_assistant_message: details }),
+    // Pre-0.4 field names, kept for existing hooks.
+    error_type: rawType,
+    error_message: details,
+  };
+}

@@ -1,5 +1,5 @@
 import { codexize } from "./codex/payload.ts";
-import type { HookRuntime } from "./runtime.ts";
+import { type HookRuntime, mergeRunDecisions } from "./runtime.ts";
 import type { DialectID, HookEventName, RunResult, RunScope } from "./types.ts";
 
 export interface HostPayloads {
@@ -30,4 +30,46 @@ export function runHooks(
     },
     scope
   );
+}
+
+/**
+ * Run a tool event whose OpenCode call maps to several Claude calls (one per
+ * file of a patch). The Codex payload runs once, with the first Claude call;
+ * decisions merge with deny > ask > allow. A tool-input rewrite is dropped when
+ * more than one call ran, because it cannot be mapped back to one patch.
+ */
+export async function runToolHooks(
+  runtime: HookRuntime,
+  events: HookEventName | Partial<Record<DialectID, HookEventName>>,
+  claude: readonly Record<string, unknown>[],
+  codex: Record<string, unknown> | undefined,
+  scope: RunScope
+): Promise<RunResult> {
+  const [first, ...rest] = claude;
+  if (first === undefined) return await runHooks(runtime, events, { claude: {}, codex }, scope);
+  if (rest.length === 0) return await runHooks(runtime, events, { claude: first, codex }, scope);
+  const runs = await Promise.all([
+    runHooks(runtime, events, { claude: first, codex }, scope),
+    ...rest.map((payload) =>
+      runHooks(
+        runtime,
+        typeof events === "string" ? events : { "claude-code": events["claude-code"] },
+        { claude: payload },
+        scope
+      )
+    ),
+  ]);
+  const decision = mergeRunDecisions(runs);
+  if (decision.updatedInput !== undefined && decision.updatedInputDialect !== "codex") {
+    decision.updatedInput = undefined;
+    decision.systemMessages.push(
+      "ignored updatedInput: this patch touches several files and cannot be rewritten per file"
+    );
+  }
+  return {
+    event: runs[0]?.event ?? (typeof events === "string" ? events : "PreToolUse"),
+    decision,
+    results: runs.flatMap((run) => run.results),
+    durationMs: Math.max(...runs.map((run) => run.durationMs)),
+  };
 }

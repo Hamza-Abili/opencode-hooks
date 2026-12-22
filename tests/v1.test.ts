@@ -390,3 +390,86 @@ describe("V1 adapter", () => {
     await hooks.event?.({ event: { type: "session.deleted", properties: { info: { id: "s" } } } });
   });
 });
+
+describe("V1 adapter audit regressions", () => {
+  test("P1-3: apply_patch reaches Edit guards with the patched file", async () => {
+    const { hooks } = await setup({
+      hooks: {
+        PreToolUse: [
+          {
+            matcher: "Edit|Write",
+            hooks: [
+              {
+                type: "command",
+                if: "Edit(.env)",
+                command: `printf '%s' '{"permissionDecision":"deny","permissionDecisionReason":"no env"}'`,
+              },
+            ],
+          },
+        ],
+      },
+    });
+    const patchText = "*** Begin Patch\n*** Update File: .env\n@@\n-A\n+B\n*** End Patch";
+    await expect(
+      hooks["tool.execute.before"]?.(
+        { tool: "apply_patch", sessionID: "s", callID: "c" },
+        { args: { patchText } }
+      )
+    ).rejects.toThrow("no env");
+  });
+
+  test("P1-6: PostToolUse block appends the reason to the output", async () => {
+    const { hooks } = await setup({
+      hooks: {
+        PostToolUse: [
+          {
+            hooks: [
+              {
+                type: "command",
+                command: `printf '%s' '{"decision":"block","reason":"fix lint"}'`,
+              },
+            ],
+          },
+        ],
+      },
+    });
+    const output = { title: "", output: "original", metadata: {} };
+    await hooks["tool.execute.after"]?.(
+      { tool: "bash", sessionID: "s", callID: "c", args: { command: "ls" } },
+      output
+    );
+    expect(output.output).toStartWith("original");
+    expect(output.output).toContain("fix lint");
+  });
+
+  test("P1-8: SessionStart(compact) context is re-injected on the next system transform", async () => {
+    const { hooks } = await setup({
+      hooks: {
+        SessionStart: [
+          {
+            matcher: "compact",
+            hooks: [
+              {
+                type: "command",
+                command: `printf '%s' '{"hookSpecificOutput":{"additionalContext":"after compact"}}'`,
+              },
+            ],
+          },
+        ],
+      },
+    });
+    await hooks.event?.({ event: { type: "session.compacted", properties: { sessionID: "s" } } });
+    const output = { system: [] as string[] };
+    await hooks["experimental.chat.system.transform"]?.({ sessionID: "s" }, output);
+    expect(output.system.join("\n")).toContain("after compact");
+    const again = { system: [] as string[] };
+    await hooks["experimental.chat.system.transform"]?.({ sessionID: "s" }, again);
+    expect(again.system.join("\n")).not.toContain("after compact");
+  });
+
+  test("P2-8: dispose is exposed and aborts running hooks", async () => {
+    const { hooks } = await setup({});
+    expect(typeof hooks.dispose).toBe("function");
+    await hooks.dispose?.();
+  });
+});

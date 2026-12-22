@@ -78,6 +78,8 @@ export const KNOWN_UNSUPPORTED_EVENTS = [
   "PostModelSwitch",
   "Elicitation",
   "ElicitationResult",
+  "Interrupt",
+  "PreSkillShellCommand",
 ] as const;
 
 export const UNSUPPORTED_HANDLERS = ["mcp_tool", "agent"] as const;
@@ -243,6 +245,8 @@ export interface Host {
     readonly fingerprint: string;
     readonly source: string;
     readonly summary: string;
+    /** Full redacted hook text (every line of the command). */
+    readonly details?: string;
     readonly message: string;
   }) => Promise<boolean>;
   readonly status?: (message: string) => void;
@@ -277,6 +281,10 @@ export interface RawHookOutput {
   readonly updatedPermissions?: readonly unknown[];
   readonly additionalContext?: string;
   readonly customInstructions?: string;
+  /** PostToolUse only: replaces what the model sees as the tool result. */
+  readonly updatedToolOutput?: unknown;
+  /** PostToolUse only: replacement for MCP tool results. */
+  readonly updatedMCPToolOutput?: unknown;
   readonly retry?: boolean;
   /** Native prompt-hook response: true allows, false rejects. */
   readonly ok?: boolean;
@@ -297,6 +305,15 @@ export interface Decision {
   updatedPermissions?: readonly unknown[];
   /** PermissionRequest only: deny with `interrupt: true`. */
   permissionInterrupt?: boolean;
+  /**
+   * PostToolUse only. Claude appends a `block` reason next to the tool
+   * result; Codex replaces the result with the feedback.
+   */
+  replaceOnBlock?: boolean;
+  /** PostToolUse only: hook replacement for the tool result. */
+  updatedToolOutput?: unknown;
+  /** PostToolUse only: hook replacement for an MCP tool result. */
+  updatedMCPToolOutput?: unknown;
   additionalContext: string[];
   customInstructions: string[];
   systemMessages: string[];

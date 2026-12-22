@@ -1,3 +1,5 @@
+import { isAbsolute, resolve } from "node:path";
+
 const DIRECT: Readonly<Record<string, string>> = {
   shell: "Bash",
   bash: "Bash",
@@ -9,6 +11,8 @@ const DIRECT: Readonly<Record<string, string>> = {
   webfetch: "WebFetch",
   websearch: "WebSearch",
   patch: "Edit",
+  apply_patch: "Edit",
+  multiedit: "Edit",
   task: "Task",
   subagent: "Task",
   todowrite: "TodoWrite",
@@ -18,6 +22,118 @@ const DIRECT: Readonly<Record<string, string>> = {
 };
 
 export type Dialect = "v1" | "v2";
+
+export interface PatchFile {
+  readonly kind: "add" | "update" | "delete";
+  readonly path: string;
+  readonly movePath?: string;
+  readonly added: readonly string[];
+  readonly removed: readonly string[];
+}
+
+/**
+ * Parse the file headers of an OpenCode/Codex `apply_patch` patch
+ * (`*** Add File:`, `*** Update File:` with optional `*** Move to:`, and
+ * `*** Delete File:`). Hunk lines are collected only for hook context.
+ */
+export function parsePatchFiles(text: string): PatchFile[] {
+  const output: Array<{
+    kind: PatchFile["kind"];
+    path: string;
+    movePath?: string;
+    added: string[];
+    removed: string[];
+  }> = [];
+  let current: (typeof output)[number] | undefined;
+  for (const rawLine of text.split(/\r?\n/)) {
+    // OpenCode matches patch markers on the trimmed line, so an indented
+    // header still starts a new file.
+    const line = rawLine.trim();
+    const header = /^\*\*\* (Add|Update|Delete) File:\s*(.+?)\s*$/.exec(line);
+    if (header !== null) {
+      const kind = header[1] === "Add" ? "add" : header[1] === "Update" ? "update" : "delete";
+      current = { kind, path: header[2] ?? "", added: [], removed: [] };
+      if (current.path.length > 0) output.push(current);
+      continue;
+    }
+    const move = /^\*\*\* Move to:\s*(.+?)\s*$/.exec(line);
+    if (move !== null && current !== undefined) {
+      current.movePath = move[1];
+      continue;
+    }
+    if (line.startsWith("***")) {
+      if (line.startsWith("*** End Patch")) current = undefined;
+      continue;
+    }
+    if (current === undefined) continue;
+    if (rawLine.startsWith("+")) current.added.push(rawLine.slice(1));
+    else if (rawLine.startsWith("-")) current.removed.push(rawLine.slice(1));
+  }
+  return output;
+}
+
+function patchSource(value: Record<string, unknown>): string | undefined {
+  for (const key of ["patchText", "patch", "command"]) {
+    const entry = value[key];
+    if (typeof entry === "string") return entry;
+  }
+  return undefined;
+}
+
+function absolute(path: string, cwd: string | undefined): string {
+  if (cwd === undefined || isAbsolute(path)) return path;
+  return resolve(cwd, path);
+}
+
+export interface ClaudeToolCall {
+  readonly name: string;
+  readonly input: Record<string, unknown>;
+}
+
+/**
+ * Translate one OpenCode tool call into the Claude tool calls hooks should
+ * see. Patch tools touch several files, so they become one call per file:
+ * `Add File` is a `Write`, `Update`/`Delete`/`Move to` are `Edit`s. A patch
+ * with no parseable file header still yields one `Edit` so `Edit` matchers
+ * run (and `if` path rules fail toward running).
+ */
+export function claudeToolCalls(
+  opencodeTool: string,
+  input: unknown,
+  dialect: Dialect = "v2",
+  servers: readonly string[] = [],
+  cwd?: string
+): ClaudeToolCall[] {
+  const name = claudeToolName(opencodeTool, servers);
+  if (opencodeTool !== "patch" && opencodeTool !== "apply_patch") {
+    return [{ name, input: claudeToolInput(opencodeTool, input, dialect) }];
+  }
+  const text = patchSource(object(input)) ?? "";
+  const files = parsePatchFiles(text);
+  if (files.length === 0) return [{ name: "Edit", input: { patch_text: text } }];
+  const calls: ClaudeToolCall[] = [];
+  for (const file of files) {
+    const path = absolute(file.path, cwd);
+    if (file.kind === "add") {
+      calls.push({ name: "Write", input: { file_path: path, content: file.added.join("\n") } });
+      continue;
+    }
+    const edit: Record<string, unknown> = {
+      file_path: path,
+      old_string: file.removed.join("\n"),
+      new_string: file.added.join("\n"),
+    };
+    if (file.kind === "delete") edit.delete = true;
+    calls.push({ name: "Edit", input: edit });
+    if (file.movePath !== undefined) {
+      calls.push({
+        name: "Edit",
+        input: { ...edit, file_path: absolute(file.movePath, cwd), moved_from: path },
+      });
+    }
+  }
+  return calls;
+}
 
 function object(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -61,6 +177,20 @@ export function claudeToolInput(
         old_string: value.oldString,
         new_string: value.newString,
         replace_all: value.replaceAll,
+      };
+    case "multiedit":
+      return {
+        file_path: filePath(value, dialect),
+        edits: Array.isArray(value.edits)
+          ? value.edits.map((entry) => {
+              const edit = object(entry);
+              return {
+                old_string: edit.oldString,
+                new_string: edit.newString,
+                replace_all: edit.replaceAll,
+              };
+            })
+          : [],
       };
     case "write":
       return { file_path: filePath(value, dialect), content: value.content };
@@ -163,6 +293,7 @@ const CODEX_DIRECT: Readonly<Record<string, string>> = {
   shell: "Bash",
   bash: "Bash",
   edit: "apply_patch",
+  multiedit: "apply_patch",
   write: "apply_patch",
   patch: "apply_patch",
 };
@@ -226,6 +357,15 @@ export function codexToolInput(
     }
     case "edit":
       return { command: synthesizePatch("edit", filePath(value, dialect), value) };
+    case "multiedit": {
+      const path = filePath(value, dialect);
+      const edits = Array.isArray(value.edits) ? value.edits.map(object) : [];
+      const hunks = edits
+        .map((edit) => `@@\n${patchText(edit.oldString, "-")}\n${patchText(edit.newString, "+")}`)
+        .join("\n");
+      const file = typeof path === "string" && path.length > 0 ? path : "(unknown file)";
+      return { command: `*** Begin Patch\n*** Update File: ${file}\n${hunks}\n*** End Patch` };
+    }
     case "write":
       return { command: synthesizePatch("write", filePath(value, dialect), value) };
     case "apply_patch":
@@ -261,6 +401,67 @@ export function codexUpdatedInput(
   if (typeof value.timeout === "number") output.timeout = value.timeout;
   if (typeof value.run_in_background === "boolean") output.background = value.run_in_background;
   return output;
+}
+
+function contentText(value: unknown): string | undefined {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) {
+    const texts = value
+      .map((entry) => object(entry))
+      .filter((entry) => entry.type === "text" && typeof entry.text === "string")
+      .map((entry) => entry.text as string);
+    return texts.length > 0 ? texts.join("\n") : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Claude passes built-in tools' structured results as `tool_response`. Build
+ * the documented shape for the tools whose result OpenCode exposes as text;
+ * every other tool keeps a bounded string preview.
+ */
+export function claudeToolResponse(
+  claudeName: string,
+  claudeInput: Record<string, unknown>,
+  content: unknown,
+  max = 20_000
+): unknown {
+  const text = contentText(content);
+  const preview = text === undefined ? toolResponsePreview(content, max) : text.slice(0, max);
+  switch (claudeName) {
+    case "Bash":
+      return { stdout: preview, stderr: "", interrupted: false, isImage: false };
+    case "Write":
+    case "Edit":
+      return typeof claudeInput.file_path === "string"
+        ? { filePath: claudeInput.file_path, success: true, output: preview }
+        : preview;
+    default:
+      return preview;
+  }
+}
+
+/**
+ * Render a hook's `updatedToolOutput` / `updatedMCPToolOutput` as the text
+ * OpenCode shows the model. Strings pass through, content-block arrays keep
+ * their text, a Bash-shaped object becomes stdout (+ stderr), and any other
+ * value is serialised as JSON.
+ */
+export function renderToolOutput(value: unknown): string {
+  if (typeof value === "string") return value;
+  const blocks = contentText(value);
+  if (blocks !== undefined) return blocks;
+  const record = object(value);
+  if (typeof record.stdout === "string" || typeof record.stderr === "string") {
+    const stdout = typeof record.stdout === "string" ? record.stdout : "";
+    const stderr = typeof record.stderr === "string" ? record.stderr : "";
+    return stderr.length > 0 ? `${stdout}${stdout.length > 0 ? "\n" : ""}${stderr}` : stdout;
+  }
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
 }
 
 export function toolResponsePreview(value: unknown, max = 20_000): string {

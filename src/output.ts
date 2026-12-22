@@ -1,6 +1,13 @@
 import type { ExecResult } from "./exec.ts";
 import type { HttpResult } from "./http.ts";
-import type { Decision, DialectID, HandlerStatus, HookEventName, RawHookOutput } from "./types.ts";
+import type {
+  Decision,
+  DialectID,
+  HandlerStatus,
+  HookEventName,
+  RawHookOutput,
+  Scope,
+} from "./types.ts";
 import { emptyDecision } from "./types.ts";
 import { firstLine } from "./util.ts";
 
@@ -84,6 +91,8 @@ function readOutput(value: unknown): RawHookOutput | undefined {
       : undefined,
     additionalContext: stringValue(specific.additionalContext ?? value.additionalContext),
     customInstructions: stringValue(specific.customInstructions ?? value.customInstructions),
+    updatedToolOutput: specific.updatedToolOutput,
+    updatedMCPToolOutput: specific.updatedMCPToolOutput,
     retry: booleanValue(specific.retry ?? value.retry),
   };
 }
@@ -100,7 +109,25 @@ export function parseHookJson(text: string): RawHookOutput | undefined {
   }
 }
 
-export function parseCommandOutput(result: ExecResult, event?: HookEventName): ParsedOutput {
+/**
+ * Claude treats exit 2 with blank stdout and a "No such file" / "can't open"
+ * stderr as a missing script, not a decision, on events where exit 2 would
+ * otherwise force Claude to keep working.
+ */
+function missingScript(result: ExecResult, event?: HookEventName, scope?: Scope): boolean {
+  if (result.exitCode !== 2 || result.stdout.trim().length > 0) return false;
+  const continuation =
+    event === "Stop" ||
+    event === "SubagentStop" ||
+    (event === "UserPromptSubmit" && scope === "plugin");
+  return continuation && /no such file|can't open/i.test(result.stderr);
+}
+
+export function parseCommandOutput(
+  result: ExecResult,
+  event?: HookEventName,
+  scope?: Scope
+): ParsedOutput {
   if (result.timedOut) {
     return {
       status: "timeout",
@@ -114,6 +141,13 @@ export function parseCommandOutput(result: ExecResult, event?: HookEventName): P
       status: "error",
       exitCode: 2,
       message: firstLine(result.stderr.trim() || "exit 2 is not a PermissionRequest decision"),
+    };
+  }
+  if (missingScript(result, event, scope)) {
+    return {
+      status: "error",
+      exitCode: 2,
+      message: firstLine(`hook script looks missing: ${result.stderr.trim()}`),
     };
   }
   if (result.exitCode === 2) {
@@ -249,13 +283,17 @@ export function mergeDecisions(
 ): Decision {
   const decision = emptyDecision();
   const reasons: string[] = [];
+  // Claude: `onFailure` has no effect on Stop/SubagentStop, because exit 2
+  // there sends the model back to work and it cannot repair a broken hook.
+  const failureCanBlock = event !== "Stop" && event !== "SubagentStop";
   for (const input of inputs) {
     const permissionRequest = event === "PermissionRequest";
+    const blockOnFailure = failureCanBlock && input.onFailure === "block";
     // A command hook that prints JSON keeps its decision, but it is still a
     // failed run when it exits with anything other than 0 or 2. An explicit
     // blocking failure policy must win over that JSON.
     const failedExit = input.exitCode !== undefined && input.exitCode !== 0 && input.exitCode !== 2;
-    if (input.onFailure === "block" && failedExit) {
+    if (blockOnFailure && failedExit) {
       if (permissionRequest) decision.permission = "deny";
       else decision.blocked = true;
       reasons.push(
@@ -266,7 +304,7 @@ export function mergeDecisions(
       continue;
     }
     if (input.status === "error" || input.status === "timeout") {
-      if (input.onFailure === "block") {
+      if (blockOnFailure) {
         if (permissionRequest) decision.permission = "deny";
         else decision.blocked = true;
         reasons.push(input.message ?? `${input.event} hook failed`);
@@ -349,12 +387,27 @@ export function mergeDecisions(
     if (output.decision === "approve" && decision.permission === undefined)
       decision.permission = "allow";
     if (output.decision === "block") {
-      if (TOOL_EVENTS.has(event) && event !== "PreToolUse") decision.blocked = true;
-      else if (event === "PreToolUse") {
+      if (TOOL_EVENTS.has(event) && event !== "PreToolUse") {
+        decision.blocked = true;
+        if (event === "PostToolUse" && dialect === "codex") decision.replaceOnBlock = true;
+      } else if (event === "PreToolUse") {
         decision.permission = "deny";
       } else decision.blocked = true;
       if (output.reason !== undefined) reasons.push(output.reason);
       else if (input.message !== undefined) reasons.push(input.message);
+    }
+    if (event === "PostToolUse" && dialect === "claude-code") {
+      if (output.updatedToolOutput !== undefined) {
+        if (decision.updatedToolOutput !== undefined) {
+          decision.systemMessages.push(
+            "multiple PostToolUse hooks returned updatedToolOutput; the last one wins"
+          );
+        }
+        decision.updatedToolOutput = output.updatedToolOutput;
+      }
+      if (output.updatedMCPToolOutput !== undefined) {
+        decision.updatedMCPToolOutput = output.updatedMCPToolOutput;
+      }
     }
     if (output.updatedInput !== undefined && event === "PreToolUse") {
       decision.updatedInput = { ...(decision.updatedInput ?? {}), ...output.updatedInput };

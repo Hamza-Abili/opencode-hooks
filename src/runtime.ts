@@ -1,10 +1,10 @@
 import { appendFile, mkdir } from "node:fs/promises";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { matchesCodexTool } from "./codex/matcher.ts";
 import { mergeCodexDecisions, parseCodexCommandOutput } from "./codex/output.ts";
 import { runCommand } from "./exec.ts";
 import { runHttp } from "./http.ts";
-import { isToolEvent, matchesIf, matchesTool } from "./matcher.ts";
+import { isToolEvent, type MatchContext, matchesIf, matchesTool } from "./matcher.ts";
 import {
   type DecisionInput,
   mergeDecisions,
@@ -71,7 +71,7 @@ function matcherValue(event: HookEventName, payload: Record<string, unknown>): s
     case "PostCompact":
       return value("trigger");
     case "StopFailure":
-      return value("error_type");
+      return value("error") ?? value("error_type");
     case "SessionEnd":
       return value("reason");
     default:
@@ -89,7 +89,8 @@ const PERMISSION_RANK: Readonly<Record<"allow" | "ask" | "deny", number>> = {
   deny: 3,
 };
 
-function mergeRunDecisions(runs: readonly RunResult[]): Decision {
+/** Merge the decisions of several runs (dialects or per-file patch calls). */
+export function mergeRunDecisions(runs: readonly RunResult[]): Decision {
   const decision = emptyDecision();
   const reasons: string[] = [];
   for (const run of runs) {
@@ -128,6 +129,13 @@ function mergeRunDecisions(runs: readonly RunResult[]): Decision {
       ];
     }
     if (current.permissionInterrupt === true) decision.permissionInterrupt = true;
+    if (current.replaceOnBlock === true) decision.replaceOnBlock = true;
+    if (current.updatedToolOutput !== undefined) {
+      decision.updatedToolOutput = current.updatedToolOutput;
+    }
+    if (current.updatedMCPToolOutput !== undefined) {
+      decision.updatedMCPToolOutput = current.updatedMCPToolOutput;
+    }
     decision.additionalContext.push(...current.additionalContext);
     decision.customInstructions.push(...current.customInstructions);
     decision.systemMessages.push(...current.systemMessages);
@@ -161,11 +169,21 @@ async function mapLimit<T, R>(
   return output;
 }
 
+/**
+ * Hard cap on Stop/SubagentStop continuations between two user prompts. The
+ * consecutive cap (`maxStopContinuations`) resets on every tool call, as in
+ * Claude, so a hook that always blocks plus a model that always calls a tool
+ * could otherwise loop forever.
+ */
+export const STOP_CONTINUATIONS_PER_TURN = 25;
+
 export class HookRuntime {
   private readonly trust: TrustManager;
   private readonly dialects: Set<DialectID>;
   private readonly once = new Set<string>();
   private readonly stops = new Map<string, number>();
+  private readonly turnStops = new Map<string, number>();
+  private readonly lifetime = new AbortController();
   private readonly warnings: string[];
   private readonly unsupportedEvents: string[];
   private readonly unsupportedHandlers: string[];
@@ -203,9 +221,47 @@ export class HookRuntime {
     return this.report().pendingTrust;
   }
 
-  /** Reset the Stop-hook continuation counter after real user or tool activity. */
+  /** Reset the consecutive Stop-hook continuation counter after tool activity. */
   noteActivity(sessionID: string): void {
     this.stops.delete(sessionID);
+  }
+
+  /** A real user prompt starts a new turn: reset both Stop counters. */
+  noteTurn(sessionID: string): void {
+    this.stops.delete(sessionID);
+    this.turnStops.delete(sessionID);
+  }
+
+  /** Forget per-session state (Stop counters and skill `once` markers). */
+  forgetSession(sessionID: string): void {
+    this.stops.delete(sessionID);
+    this.turnStops.delete(sessionID);
+    const prefix = `${sessionID}\u0000`;
+    for (const key of this.once) if (key.startsWith(prefix)) this.once.delete(key);
+  }
+
+  /**
+   * Abort every running hook (sync and async). Command hooks run in their own
+   * process group, which is killed. Called when the plugin unloads.
+   */
+  dispose(): void {
+    this.lifetime.abort(new Error("opencode-hooks unloaded"));
+  }
+
+  private signalFor(signal?: AbortSignal): AbortSignal {
+    return signal === undefined
+      ? this.lifetime.signal
+      : AbortSignal.any([signal, this.lifetime.signal]);
+  }
+
+  /** Directories Claude `if` path rules anchor at, for one source. */
+  private matchContext(source: HookSource): MatchContext {
+    const cwd = this.input.host.directory;
+    const home = this.input.host.home;
+    let anchor = cwd;
+    if (source.scope === "user") anchor = join(home, ".claude");
+    else if (source.label.startsWith("extra:")) anchor = dirname(source.path);
+    return { cwd, home, anchor };
   }
 
   async prefetchTrust(): Promise<void> {
@@ -247,7 +303,9 @@ export class HookRuntime {
         for (const handler of entry.group.hooks) {
           if (handler.if !== undefined) {
             if (!isToolEvent(event) || toolName === undefined) continue;
-            if (!matchesIf(handler.if, toolName, payload.tool_input)) continue;
+            if (!matchesIf(handler.if, toolName, payload.tool_input, this.matchContext(source))) {
+              continue;
+            }
           }
           output.push({ source, entry, handler, groupMatcher: entry.group.matcher });
         }
@@ -335,6 +393,7 @@ export class HookRuntime {
     } as const;
     const elapsed = (): number => (this.input.host.now?.() ?? Date.now()) - started;
     const handler = execution.handler;
+    signal = this.signalFor(signal);
 
     if (handler.type === "mcp_tool" || handler.type === "agent" || handler.type === "unknown") {
       return { ...base, status: "skipped", durationMs: elapsed(), message: handler.reason };
@@ -349,8 +408,11 @@ export class HookRuntime {
       };
     }
 
-    const key = `${execution.source.id}:${hookFingerprint(execution.source, handler, event, execution.groupMatcher)}`;
-    if (handler.once === true && this.once.has(key)) {
+    // Claude honours `once` only for skill frontmatter hooks, and skill hooks
+    // live per conversation, so the marker is scoped to the session.
+    const once = handler.once === true && execution.source.scope === "skill";
+    const key = `${scope.sessionID}\u0000${execution.source.id}:${hookFingerprint(execution.source, handler, event, execution.groupMatcher)}`;
+    if (once && this.once.has(key)) {
       return {
         ...base,
         status: "skipped",
@@ -381,7 +443,7 @@ export class HookRuntime {
 
     if (handler.type === "command") {
       if (handler.async === true) {
-        if (handler.once === true) this.once.add(key);
+        if (once) this.once.add(key);
         void runCommand(
           {
             handler,
@@ -390,7 +452,8 @@ export class HookRuntime {
             options: this.input.options,
             env: this.input.host.env,
             stdin: JSON.stringify(payload),
-            signal,
+            // Background hooks outlive the triggering call, not the plugin.
+            signal: this.lifetime.signal,
           },
           event
         )
@@ -419,8 +482,8 @@ export class HookRuntime {
       const parsed =
         dialect === "codex"
           ? parseCodexCommandOutput(result, event)
-          : parseCommandOutput(result, event);
-      if (parsed.status === "success" && handler.once === true) this.once.add(key);
+          : parseCommandOutput(result, event, execution.source.scope);
+      if (parsed.status === "success" && once) this.once.add(key);
       let output = parsed.output;
       let message = parsed.message;
       if (parsed.plainText !== undefined) {
@@ -455,7 +518,7 @@ export class HookRuntime {
         fetchImpl: this.input.host.fetch,
       });
       const parsed = parseHttpOutput(result);
-      if (parsed.status === "success" && handler.once === true) this.once.add(key);
+      if (parsed.status === "success" && once) this.once.add(key);
       return {
         ...base,
         status: parsed.status,
@@ -485,7 +548,7 @@ export class HookRuntime {
       };
     }
     const parsed = parsePromptOutput(promptResult.text);
-    if (parsed.status === "success" && handler.once === true) this.once.add(key);
+    if (parsed.status === "success" && once) this.once.add(key);
     return {
       ...base,
       status: parsed.status,
@@ -608,20 +671,25 @@ export class HookRuntime {
   private guardStop(event: HookEventName, sessionID: string, decision: Decision): Decision {
     if (event !== "Stop" && event !== "SubagentStop") return decision;
     const count = this.stops.get(sessionID) ?? 0;
+    const turn = this.turnStops.get(sessionID) ?? 0;
     if (!decision.blocked) {
       this.stops.delete(sessionID);
       return decision;
     }
-    if (count >= this.input.options.maxStopContinuations) {
+    const consecutive = count >= this.input.options.maxStopContinuations;
+    if (consecutive || turn >= STOP_CONTINUATIONS_PER_TURN) {
       const limited = emptyDecision();
       limited.additionalContext = decision.additionalContext;
       limited.systemMessages = [
         ...decision.systemMessages,
-        `Stop hook blocked ${count} times; allowing the session to stop to avoid a loop.`,
+        consecutive
+          ? `Stop hook blocked ${count} times; allowing the session to stop to avoid a loop.`
+          : `Stop hooks continued this turn ${turn} times; allowing the session to stop to avoid a loop.`,
       ];
       return limited;
     }
     this.stops.set(sessionID, count + 1);
+    this.turnStops.set(sessionID, turn + 1);
     return decision;
   }
 

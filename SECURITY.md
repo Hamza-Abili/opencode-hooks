@@ -21,10 +21,14 @@ committed to a repository you do not control.
   of each hook (V2). A permission `evaluate` hook raises every `claude_hook`
   action to `ask` without downgrading an existing `deny`, so a permissive `*`
   rule cannot silently approve a hook.
-  The prompt shows a fingerprint resource; the summary is in the metadata.
+  The prompt shows a fingerprint resource. The message and the `command`
+  metadata carry the full redacted command or prompt (every line, with line
+  and byte counts). Hooks over 8 KiB are refused in prompt mode; trust them
+  by fingerprint after review. Concurrent tool calls share one prompt per
+  hook.
   Approvals are stored in
   `~/.config/opencode/claude-hooks-trust.json` with mode `0600`, keyed by a
-  SHA-256 fingerprint of the hook's behaviour. The path is not read from
+  SHA-256 fingerprint of the hook definition. The path is not read from
   `XDG_CONFIG_HOME`, so a repository `.env` cannot relocate the store. An
   explicit `trustFile` option overrides it.
 - `trust: "none"` runs only hooks listed in `trusted`.
@@ -34,6 +38,24 @@ committed to a repository you do not control.
 A fingerprint covers the source path, event, matcher, command, arguments,
 shell, URL, headers, prompt, model, `if` rule, `onFailure` and `async`.
 Editing any of them changes the fingerprint and requires a new approval.
+The fingerprint hashes the command **text**, not the files it executes: a
+hook that runs `${CLAUDE_PROJECT_DIR}/.claude/hooks/check.sh` keeps its
+approval when `check.sh` changes. Review the scripts a hook runs, and do not
+approve script-path hooks in repositories whose contents you do not control.
+
+The trust store is written atomically under an advisory lock file and
+re-read before each write; only the new approval is added on top of what is
+on disk, so approvals from concurrent OpenCode instances merge and entries
+removed by hand stay removed. A store that cannot be parsed is renamed to
+`claude-hooks-trust.json.corrupt-<timestamp>` before a new one is written;
+it is never silently overwritten.
+
+Untrusted project and local settings cannot disable trusted hooks:
+`disableAllHooks` in an untrusted file only drops that file's own hooks, and
+its `enabledPlugins: false` cannot turn off a plugin a trusted scope enabled.
+Plugin options themselves can also come from a project `opencode.json`;
+OpenCode loads project plugins and their options, so options are not a
+boundary against a malicious repository.
 Timeout, `statusMessage` and `once` are presentation/operational fields and do
 not trigger re-approval. Skill hooks are keyed by skill id and path, so two
 skills with the same name cannot share trust.
@@ -96,12 +118,16 @@ user can read.
   exit code, duration and a redacted one-line message. They do not contain
   payloads or full command text.
 - Trust-store records contain the source, label, redacted summary, timestamp
-  and fingerprint, not the full command.
+  and fingerprint, not the full command. Trust prompts (V2) show the full
+  redacted command to the user through OpenCode's permission UI.
 - Redaction is best effort. Do not put secrets in hook commands.
 
 ## Known limitations
 
 - Command hooks are not sandboxed.
+- An approval that could not be saved (for example, a read-only trust store)
+  is honoured only until the OpenCode process exits; OpenCode asks again after
+  a restart.
 - `mcp_tool` and `agent` handlers are not executed for either dialect.
 - Claude `Setup` is not emitted. Claude `PermissionRequest` runs only on actual
   OpenCode asks on V2, omits `permission_suggestions`, skips prompt handlers

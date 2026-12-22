@@ -1,5 +1,5 @@
 import { homedir } from "node:os";
-import { runHooks } from "./bridge.ts";
+import { runHooks, runToolHooks } from "./bridge.ts";
 import { parseOptions } from "./options.ts";
 import {
   compactPayload,
@@ -7,20 +7,25 @@ import {
   promptPayload,
   sessionEndPayload,
   sessionStartPayload,
+  stopFailurePayload,
   stopPayload,
   subagentPayload,
   toolPayload,
+  withAgent,
 } from "./payload.ts";
 import { HookRuntime } from "./runtime.ts";
 import { loadOpenCodeSkills } from "./skills.ts";
 import { discover } from "./sources.ts";
 import {
-  claudeToolInput,
+  type ClaudeToolCall,
+  claudeToolCalls,
   claudeToolName,
+  claudeToolResponse,
   codexToolInput,
   codexToolName,
   codexUpdatedInput,
   opencodeToolInput,
+  renderToolOutput,
 } from "./tools.ts";
 import type { AdapterEnvironment, Host, RunScope } from "./types.ts";
 import { redact } from "./util.ts";
@@ -74,6 +79,8 @@ interface Tracked {
   parentID?: string;
   started: boolean;
   skills: Set<string>;
+  /** SessionStart(compact) context waiting for the next system transform. */
+  compactContext?: string[];
 }
 
 function object(value: unknown): Json {
@@ -155,13 +162,34 @@ export async function server(
     };
   };
 
+  const toolPayloads = (
+    eventName: "PreToolUse" | "PostToolUse",
+    sessionID: string,
+    calls: readonly ClaudeToolCall[],
+    callID: string,
+    extra: (call: ClaudeToolCall) => Record<string, unknown> = () => ({})
+  ): Record<string, unknown>[] => {
+    const current = tracked(sessionID);
+    const scope = scopeFor(sessionID);
+    return calls.map((call) =>
+      withAgent(
+        {
+          ...toolPayload(eventName, scope, directory, call.name, call.input, callID),
+          ...extra(call),
+        },
+        current.parentID === undefined ? undefined : sessionID,
+        current.agent
+      )
+    );
+  };
+
   const hooks: V1Hooks = {
     "chat.message": async (event, output) => {
       const textPart = [...output.parts].reverse().find((part) => part.type === "text");
       if (textPart === undefined) return;
       const text = typeof textPart.text === "string" ? textPart.text : "";
       if (text.length === 0 || typeof event.sessionID !== "string") return;
-      runtime.noteActivity(event.sessionID);
+      runtime.noteTurn(event.sessionID);
       const current = tracked(event.sessionID);
       if (typeof event.agent === "string") current.agent = event.agent;
       const contexts: string[] = [];
@@ -213,35 +241,17 @@ export async function server(
         if (skillID !== undefined) current.skills.add(skillID);
       }
       const claudeName = claudeToolName(event.tool);
-      const claudeInput = claudeToolInput(event.tool, output.args, "v1");
+      const calls = claudeToolCalls(event.tool, output.args, "v1", [], directory);
       const codexName = codexEnabled ? codexToolName(event.tool) : "";
-      const codexInput = codexEnabled ? codexToolInput(event.tool, output.args, "v1") : claudeInput;
+      const codexInput = codexEnabled ? codexToolInput(event.tool, output.args, "v1") : {};
       const toolScope = scopeFor(event.sessionID);
-      const result = await runHooks(
+      const result = await runToolHooks(
         runtime,
         "PreToolUse",
-        {
-          claude: toolPayload(
-            "PreToolUse",
-            toolScope,
-            directory,
-            claudeName,
-            claudeInput,
-            event.callID
-          ),
-          ...(codexEnabled
-            ? {
-                codex: toolPayload(
-                  "PreToolUse",
-                  toolScope,
-                  directory,
-                  codexName,
-                  codexInput,
-                  event.callID
-                ),
-              }
-            : {}),
-        },
+        toolPayloads("PreToolUse", event.sessionID, calls, event.callID),
+        codexEnabled
+          ? toolPayload("PreToolUse", toolScope, directory, codexName, codexInput, event.callID)
+          : undefined,
         toolScope
       );
       for (const message of result.decision.systemMessages) host.status?.(message);
@@ -283,41 +293,29 @@ export async function server(
       if (typeof event.sessionID !== "string") return;
       runtime.noteActivity(event.sessionID);
       const claudeName = claudeToolName(event.tool);
-      const claudeInput = claudeToolInput(event.tool, event.args, "v1");
+      const calls = claudeToolCalls(event.tool, event.args, "v1", [], directory);
       const codexName = codexEnabled ? codexToolName(event.tool) : "";
-      const codexInput = codexEnabled ? codexToolInput(event.tool, event.args, "v1") : claudeInput;
+      const codexInput = codexEnabled ? codexToolInput(event.tool, event.args, "v1") : {};
       const toolScope = scopeFor(event.sessionID);
-      const result = await runHooks(
+      const result = await runToolHooks(
         runtime,
         "PostToolUse",
-        {
-          claude: {
-            ...toolPayload(
-              "PostToolUse",
-              toolScope,
-              directory,
-              claudeName,
-              claudeInput,
-              event.callID
-            ),
-            tool_response: output.output,
-          },
-          ...(codexEnabled
-            ? {
-                codex: {
-                  ...toolPayload(
-                    "PostToolUse",
-                    toolScope,
-                    directory,
-                    codexName,
-                    codexInput,
-                    event.callID
-                  ),
-                  tool_response: output.output,
-                },
-              }
-            : {}),
-        },
+        toolPayloads("PostToolUse", event.sessionID, calls, event.callID, (call) => ({
+          tool_response: claudeToolResponse(call.name, call.input, output.output),
+        })),
+        codexEnabled
+          ? {
+              ...toolPayload(
+                "PostToolUse",
+                toolScope,
+                directory,
+                codexName,
+                codexInput,
+                event.callID
+              ),
+              tool_response: output.output,
+            }
+          : undefined,
         toolScope
       );
       for (const message of result.decision.systemMessages) host.status?.(message);
@@ -328,8 +326,18 @@ export async function server(
         output.output = result.decision.stopReason ?? result.decision.reason ?? "stopped by hook";
         return;
       }
+      const replacement =
+        claudeName.startsWith("mcp__") && result.decision.updatedMCPToolOutput !== undefined
+          ? result.decision.updatedMCPToolOutput
+          : result.decision.updatedToolOutput;
+      if (replacement !== undefined) output.output = renderToolOutput(replacement);
       if (result.decision.blocked) {
-        output.output = result.decision.reason ?? "blocked by hook";
+        const reason = result.decision.reason ?? "blocked by hook";
+        // Claude appends the reason next to the output; Codex replaces it.
+        output.output =
+          result.decision.replaceOnBlock === true
+            ? reason
+            : `${output.output}\n\n${contextBlock(`PostToolUse hook feedback: ${reason}`)}`;
       }
       if (result.decision.additionalContext.length > 0) {
         output.output = `${output.output}\n\n${contextBlock(result.decision.additionalContext.join("\n\n"))}`;
@@ -339,6 +347,11 @@ export async function server(
     "experimental.chat.system.transform": async (event, output) => {
       if (typeof event.sessionID !== "string") return;
       const current = tracked(event.sessionID);
+      if (current.compactContext !== undefined) {
+        const compactContext = current.compactContext.join("\n\n");
+        current.compactContext = undefined;
+        if (compactContext.length > 0) output.system.push(contextBlock(compactContext));
+      }
       if (current.started) return;
       current.started = true;
       const sessionScope = scopeFor(event.sessionID);
@@ -429,6 +442,7 @@ export async function server(
         const payload = sessionEndPayload("SessionEnd", endScope, directory, "other");
         await runHooks(runtime, "SessionEnd", { claude: payload, codex: payload }, endScope);
         sessions.delete(id);
+        runtime.forgetSession(id);
         return;
       }
       if (event.type === "session.compacted") {
@@ -446,23 +460,24 @@ export async function server(
           directory,
           "compact"
         );
-        await runHooks(
+        const started = await runHooks(
           runtime,
           "SessionStart",
           { claude: compactStart, codex: compactStart },
           compactScope
         );
+        for (const message of started.decision.systemMessages) host.status?.(message);
+        // Re-inject on the next system-prompt transform, as Claude does.
+        if (started.decision.additionalContext.length > 0) {
+          tracked(id).compactContext = started.decision.additionalContext;
+        }
         return;
       }
       if (event.type === "session.error") {
         const error = object(data.error);
         await runtime.run(
           "StopFailure",
-          {
-            ...stopPayload("StopFailure", scopeFor(id), directory, false),
-            error_type: typeof error.name === "string" ? error.name : "unknown",
-            error_message: typeof error.message === "string" ? error.message : undefined,
-          },
+          stopFailurePayload(scopeFor(id), directory, error),
           scopeFor(id)
         );
         return;
@@ -481,6 +496,10 @@ export async function server(
         );
       }
     },
+  };
+
+  hooks.dispose = async () => {
+    runtime.dispose();
   };
 
   return hooks;
