@@ -12,6 +12,7 @@ import {
   parseHttpOutput,
   parsePromptOutput,
 } from "./output.ts";
+import { patchPayloads } from "./patch.ts";
 import { hookFingerprint, hookSummary, TrustManager } from "./trust.ts";
 import type {
   Decision,
@@ -49,6 +50,12 @@ interface Execution {
   readonly entry: HookEntry;
   readonly handler: HookHandler;
   readonly groupMatcher?: string;
+}
+
+interface DialectRun {
+  readonly dialect: DialectID;
+  readonly event: HookEventName;
+  readonly payload: Record<string, unknown>;
 }
 
 function matcherValue(event: HookEventName, payload: Record<string, unknown>): string | undefined {
@@ -115,7 +122,7 @@ function mergeRunDecisions(runs: readonly RunResult[]): Decision {
         JSON.stringify(decision.updatedInput) !== JSON.stringify(current.updatedInput)
       ) {
         decision.systemMessages.push(
-          "multiple hook dialects rewrote the tool input; the last completed rewrite wins"
+          "multiple hooks rewrote the tool input; the last completed rewrite wins"
         );
       }
       decision.updatedInput = current.updatedInput;
@@ -323,7 +330,8 @@ export class HookRuntime {
     payload: Record<string, unknown>,
     scope: RunScope,
     dialect: DialectID,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    declined?: Set<string>
   ): Promise<HandlerResult> {
     const started = this.input.host.now?.() ?? Date.now();
     const base = {
@@ -359,14 +367,17 @@ export class HookRuntime {
       };
     }
 
-    const trusted = await this.trust.isTrusted(
-      execution.source,
-      handler,
-      event,
-      execution.groupMatcher,
-      scope.sessionID
-    );
+    const trusted =
+      declined?.has(key) !== true &&
+      (await this.trust.isTrusted(
+        execution.source,
+        handler,
+        event,
+        execution.groupMatcher,
+        scope.sessionID
+      ));
     if (!trusted) {
+      declined?.add(key);
       return {
         ...base,
         status: "untrusted",
@@ -500,12 +511,13 @@ export class HookRuntime {
     payload: Record<string, unknown>,
     scope: RunScope,
     dialect: DialectID,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    declined?: Set<string>
   ): Promise<RunResult> {
     const started = this.input.host.now?.() ?? Date.now();
     const executions = this.executions(event, payload, scope, dialect);
     const results = await mapLimit(executions, CONCURRENCY, (execution) =>
-      this.execute(execution, event, payload, scope, dialect, signal)
+      this.execute(execution, event, payload, scope, dialect, signal, declined)
     );
 
     const decisionInputs: DecisionInput[] = [];
@@ -542,6 +554,30 @@ export class HookRuntime {
     };
   }
 
+  /**
+   * Run one dialect. A patch is one OpenCode call but several Claude file
+   * edits, so Claude hooks run once per touched file, in patch order. A
+   * PermissionRequest stays whole: OpenCode authorizes all files with one
+   * answer, so approving one file must not approve the rest.
+   */
+  private async runDialect(
+    { dialect, event, payload }: DialectRun,
+    scope: RunScope,
+    signal?: AbortSignal
+  ): Promise<RunResult[]> {
+    const payloads =
+      dialect === "claude-code" && event !== "PermissionRequest"
+        ? patchPayloads(payload)
+        : [payload];
+    // A declined trust prompt is not stored; remember it for the rest of the patch.
+    const declined = new Set<string>();
+    const runs: RunResult[] = [];
+    for (const entry of payloads) {
+      runs.push(await this.runOne(event, entry, scope, dialect, signal, declined));
+    }
+    return runs;
+  }
+
   /** Claude-only entry point kept for existing hosts and tests. */
   async run(
     event: HookEventName,
@@ -568,11 +604,7 @@ export class HookRuntime {
     signal?: AbortSignal
   ): Promise<RunResult> {
     const started = this.input.host.now?.() ?? Date.now();
-    const selected: Array<{
-      dialect: DialectID;
-      event: HookEventName;
-      payload: Record<string, unknown>;
-    }> = [];
+    const selected: DialectRun[] = [];
     for (const dialect of ["claude-code", "codex"] as const) {
       const payload = payloads[dialect];
       if (payload === undefined) continue;
@@ -590,9 +622,9 @@ export class HookRuntime {
         durationMs: (this.input.host.now?.() ?? Date.now()) - started,
       };
     }
-    const runs = await Promise.all(
-      selected.map((entry) => this.runOne(entry.event, entry.payload, scope, entry.dialect, signal))
-    );
+    const runs = (
+      await Promise.all(selected.map((entry) => this.runDialect(entry, scope, signal)))
+    ).flat();
     const event = runs[0]?.event ?? "SessionStart";
     const results = runs.flatMap((result) => result.results);
     const decision = this.guardStop(event, scope.sessionID, mergeRunDecisions(runs));

@@ -15,6 +15,11 @@ describe("claudeToolName", () => {
     expect(claudeToolName("task")).toBe("Task");
   });
 
+  test("maps both patch tools to Edit", () => {
+    expect(claudeToolName("patch")).toBe("Edit");
+    expect(claudeToolName("apply_patch")).toBe("Edit");
+  });
+
   test("maps MCP tools with the longest server prefix", () => {
     expect(claudeToolName("db_query", ["db"])).toBe("mcp__db__query");
     expect(claudeToolName("my_db_query", ["my", "my_db"])).toBe("mcp__my_db__query");

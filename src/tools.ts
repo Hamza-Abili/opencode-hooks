@@ -9,6 +9,7 @@ const DIRECT: Readonly<Record<string, string>> = {
   webfetch: "WebFetch",
   websearch: "WebSearch",
   patch: "Edit",
+  apply_patch: "Edit",
   task: "Task",
   subagent: "Task",
   todowrite: "TodoWrite",

@@ -379,6 +379,7 @@ not control.
 - Codex inline `[hooks]` in `config.toml`, managed inline hooks, plugin
   discovery and native Windows are not implemented; use WSL or a POSIX shell.
   Codex `commandWindows` is reported and ignored.
+- Claude file hooks run once for each path in a V1 `apply_patch` or V2 `patch` call, with that path in `tool_input.file_path`. A move runs them for both the old and the new path. Added files arrive as `Write` with their `content`. Updates, moves and deletions arrive as `Edit` with the full `patchText` and without `old_string` or `new_string`. Use an `Edit|Write` matcher to cover every file; a Claude matcher written as `apply_patch` or `patch` does not match. One denial blocks the whole patch. `PermissionRequest` still runs once as `Edit` with the full patch, because OpenCode asks one question for all of its files. Declining to trust a hook skips it for the rest of that patch.
 - Codex hooks receive the original patch text for V1 `apply_patch` and V2 `patch`. For structured edit and write tools the bridge synthesises an approximate patch. Patch input rewrites remain unsupported.
 - Codex `model` and `turn_id` are not projected yet; hooks that require them
   should use Claude or wait for a later release. `additionalContextLimit` is not
