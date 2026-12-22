@@ -85,7 +85,8 @@ Claude Code discovery is unchanged and enabled by default. It reads:
 - OpenCode skills with `hooks:` frontmatter (V2 registry, V1 filesystem scan)
 
 When the project directory is your home directory, the plugin loads user
-settings, skills-directory plugins and subagent hooks once. It still reads
+settings, skills-directory plugins and subagent hooks once, including when one
+of the two paths reaches the home directory through a symlink. It still reads
 `.claude/settings.local.json` with its usual project trust rules.
 
 ### Codex

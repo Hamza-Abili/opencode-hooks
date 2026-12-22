@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs";
 import { opendir, readdir } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { discoverCodex } from "./codex/sources.ts";
@@ -25,8 +26,18 @@ export interface DiscoverInput {
   readonly env?: Readonly<Record<string, string | undefined>>;
 }
 
+// Compare real paths so a symlinked home (for example /home -> /var/home) is
+// still recognised when the host passes the other spelling.
+function canonicalSync(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
 function isHome({ directory, home }: DiscoverInput): boolean {
-  return resolve(directory) === resolve(home);
+  return canonicalSync(directory) === canonicalSync(home);
 }
 
 const SETTINGS_ORDER: ReadonlyArray<{
