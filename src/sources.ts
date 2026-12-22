@@ -189,9 +189,11 @@ function sourceID(scope: Scope, path: string, activator?: string): string {
 }
 
 async function pluginHookFiles(pluginPath: string): Promise<string[]> {
+  const root = canonicalSync(pluginPath);
   const output: string[] = [];
   const hooksFile = join(pluginPath, "hooks", "hooks.json");
-  if (await pathExists(hooksFile)) output.push(hooksFile);
+  if ((await pathExists(hooksFile)) && isInside(root, canonicalSync(hooksFile)))
+    output.push(hooksFile);
   const manifest = await readJsonFile<unknown>(join(pluginPath, ".claude-plugin", "plugin.json"));
   if (isObject(manifest)) {
     const hooks = manifest.hooks;
@@ -199,7 +201,7 @@ async function pluginHookFiles(pluginPath: string): Promise<string[]> {
     for (const value of values) {
       if (typeof value !== "string") continue;
       const resolved = resolve(pluginPath, value);
-      if (!isInside(pluginPath, resolved)) continue;
+      if (!isInside(root, canonicalSync(resolved))) continue;
       output.push(resolved);
     }
   }

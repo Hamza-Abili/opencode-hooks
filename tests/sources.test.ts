@@ -357,6 +357,41 @@ describe("discover plugins", () => {
     expect(result.sources.filter((source) => source.scope === "plugin")).toHaveLength(0);
   });
 
+  test("rejects manifest hook paths that escape the plugin root through a symlink", async () => {
+    const { directory, home } = await project();
+    const plugin = join(directory, "plugin");
+    await writeJson(join(plugin, ".claude-plugin", "plugin.json"), {
+      name: "demo",
+      hooks: ["./outside-link.json"],
+    });
+    await writeJson(join(directory, "outside.json"), {
+      hooks: { Stop: [{ hooks: [commandHook] }] },
+    });
+    await symlink(join(directory, "outside.json"), join(plugin, "outside-link.json"));
+    const result = await discover({
+      directory,
+      home,
+      options: opts(directory, { plugins: [plugin] }),
+    });
+    expect(result.sources.filter((source) => source.scope === "plugin")).toHaveLength(0);
+  });
+
+  test("rejects hooks/hooks.json that escapes the plugin root through a symlink", async () => {
+    const { directory, home } = await project();
+    const plugin = join(directory, "plugin");
+    await writeJson(join(plugin, ".claude-plugin", "plugin.json"), { name: "demo" });
+    await writeJson(join(directory, "outside", "hooks.json"), {
+      hooks: { Stop: [{ hooks: [commandHook] }] },
+    });
+    await symlink(join(directory, "outside"), join(plugin, "hooks"));
+    const result = await discover({
+      directory,
+      home,
+      options: opts(directory, { plugins: [plugin] }),
+    });
+    expect(result.sources.filter((source) => source.scope === "plugin")).toHaveLength(0);
+  });
+
   test("loads a skills-directory plugin when defaultEnabled", async () => {
     const { directory, home } = await project();
     const plugin = join(home, ".claude", "skills", "demo");
