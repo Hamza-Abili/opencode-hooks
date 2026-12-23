@@ -381,6 +381,18 @@ describe("V1 adapter", () => {
     expect(await readTextFile(join(directory, "stop.txt"))).toBeUndefined();
   });
 
+  test("Codex Stop hooks receive a null last_assistant_message", async () => {
+    const { hooks, directory } = await setup(
+      {},
+      { trust: "all", dialects: ["codex"], codexSources: [".codex"] },
+      { hooks: { Stop: [{ hooks: [{ type: "command", command: "cat > stop.json" }] }] } }
+    );
+    await hooks["experimental.chat.system.transform"]?.({ sessionID: "s" }, { system: [] });
+    await hooks.event?.({ event: { type: "session.idle", properties: { sessionID: "s" } } });
+    const payload = JSON.parse((await readTextFile(join(directory, "stop.json"))) ?? "{}");
+    expect(payload).toMatchObject({ hook_event_name: "Stop", last_assistant_message: null });
+  });
+
   test("SessionEnd fires on session.deleted", async () => {
     const { hooks } = await setup({
       hooks: {
