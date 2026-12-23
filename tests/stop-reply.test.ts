@@ -1,65 +1,43 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { readTextFile } from "../src/util.ts";
-import { setup } from "../src/v2.ts";
-import { tempDir, writeJson } from "./helpers.ts";
+import { setupContext } from "./v2-host.ts";
 
 type Json = Record<string, unknown>;
 
-/** A V2 host that only offers what the Stop path needs. */
-async function stopHost(sessionContext: () => Promise<unknown>, events: readonly string[]) {
-  const directory = await tempDir("och-stop-");
+/** Claude and Codex hooks that save their payload, and a session with a given history. */
+async function stopHost(sessionContext: () => unknown, events: readonly string[]) {
   const hooksFor = (file: string) => ({
     hooks: Object.fromEntries(
       events.map((event) => [event, [{ hooks: [{ type: "command", command: `cat > ${file}` }] }]])
     ),
   });
-  await writeJson(join(directory, ".claude", "settings.json"), hooksFor("claude.json"));
-  await writeJson(join(directory, ".codex", "hooks.json"), hooksFor("codex.json"));
-  const callbacks = new Map<string, (event: Json) => Promise<void> | void>();
-  const disposable = async () => ({ dispose: () => undefined });
-  let reads = 0;
-  await setup(
-    {
-      app: { version: "2.6.7" },
-      location: { directory },
-      options: { trust: "all", dialects: ["claude-code", "codex"], codexSources: [".codex"] },
-      session: {
-        hook: async (name: string, callback: (event: Json) => Promise<void> | void) => {
-          callbacks.set(name, callback);
-          return { dispose: () => undefined };
-        },
-        get: async ({ sessionID }: { sessionID: string }) => ({
-          parentID: sessionID === "child" ? "root" : undefined,
-          agent: "build",
-        }),
-        context: () => {
-          reads += 1;
-          return sessionContext();
-        },
-        synthetic: async () => ({}),
-        interrupt: async () => ({}),
-        prompt: async () => ({}),
-      },
-      command: { transform: disposable },
-      tool: { hook: disposable, transform: disposable },
-    },
-    { home: join(directory, "home") }
+  const { fake, directory } = await setupContext(
+    hooksFor("claude.json"),
+    [],
+    { trust: "all", dialects: ["claude-code", "codex"], codexSources: [".codex"] },
+    hooksFor("codex.json")
   );
+  const reads: string[] = [];
+  (fake.ctx.session as Json).context = ({ sessionID }: { sessionID: string }) => {
+    reads.push(sessionID);
+    return sessionContext();
+  };
   const stop = async (sessionID: string): Promise<{ claude: Json; codex: Json }> => {
-    await callbacks.get("context")?.({ sessionID, system: [] });
-    await callbacks.get("experimental.idle")?.({ sessionID, background: [] });
+    await fake.hooks.get("context")?.({ sessionID, system: [] });
+    await fake.hooks.get("experimental.idle")?.({ sessionID, background: [] });
     const read = async (file: string) =>
       JSON.parse((await readTextFile(join(directory, file))) ?? "{}") as Json;
     return { claude: await read("claude.json"), codex: await read("codex.json") };
   };
-  return { stop, reads: () => reads };
+  return { stop, reads };
 }
 
 const reply = {
   type: "assistant",
   finish: "stop",
   content: [
+    { type: "text", text: "" },
     { type: "text", text: "first" },
     { type: "reasoning", text: "hidden" },
     { type: "text", text: "last" },
@@ -79,32 +57,55 @@ describe("last_assistant_message on V2", () => {
         last_assistant_message: "first\n\nlast",
       });
     }
+    expect(host.reads).toEqual([sessionID]);
+    expect(claude).not.toHaveProperty("agent_transcript_path");
+    expect(codex.agent_transcript_path).toBe(event === "SubagentStop" ? null : undefined);
+  });
+
+  test.each([
+    ["cut off by the output limit", [{ ...reply, finish: "length" }]],
+    ["in a wrapped response", { data: [reply] }],
+  ])("a reply %s is reported", async (_name, messages) => {
+    const host = await stopHost(async () => messages, ["Stop"]);
+    const { claude } = await host.stop("root");
+    expect(claude.last_assistant_message).toBe("first\n\nlast");
   });
 
   test.each([
     ["a newer user message", { type: "user", text: "again" }],
     ["a failed reply", { ...reply, error: { type: "unknown" } }],
     ["a reply cut off by tool calls", { ...reply, finish: "tool-calls" }],
+    ["a reply that never finished", { ...reply, finish: undefined }],
     ["a reply without text", { ...reply, content: [{ type: "reasoning", text: "hidden" }] }],
   ])("an older reply is not reported after %s", async (_name, newest) => {
     const host = await stopHost(async () => [reply, newest], ["Stop"]);
-    const { claude } = await host.stop("root");
+    const { claude, codex } = await host.stop("root");
     expect(claude.hook_event_name).toBe("Stop");
     expect(claude).not.toHaveProperty("last_assistant_message");
+    expect(codex.last_assistant_message).toBeNull();
   });
 
-  test("Stop hooks still run when the session cannot be read", async () => {
-    const host = await stopHost(() => Promise.reject(new TypeError("unavailable")), ["Stop"]);
-    const { claude } = await host.stop("root");
+  test.each([
+    ["rejects", () => Promise.reject(new TypeError("unavailable"))],
+    [
+      "throws",
+      () => {
+        throw new TypeError("unavailable");
+      },
+    ],
+  ])("Stop hooks still run when reading the session %s", async (_name, read) => {
+    const host = await stopHost(read, ["Stop"]);
+    const { claude, codex } = await host.stop("root");
     expect(claude.hook_event_name).toBe("Stop");
     expect(claude).not.toHaveProperty("last_assistant_message");
+    expect(codex.last_assistant_message).toBeNull();
   });
 
   test("the session is not read when no hook listens for the event", async () => {
     const host = await stopHost(async () => [reply], ["Stop"]);
     await host.stop("child");
-    expect(host.reads()).toBe(0);
+    expect(host.reads).toEqual([]);
     await host.stop("root");
-    expect(host.reads()).toBe(1);
+    expect(host.reads).toEqual(["root"]);
   });
 });

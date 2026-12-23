@@ -233,7 +233,7 @@ Keep your existing `~/.codex/hooks.json`:
 }
 ```
 
-Codex matches plain tool names and `|`-separated names exactly. Other patterns use regular expressions. The `apply_patch` tool also matches the `Edit` and `Write` aliases. Hooks receive Codex JSON on stdin with `session_id`, `cwd`, `hook_event_name`, `tool_name`, `tool_input`, `tool_use_id`, and `permission_mode`. The bridge supplies `null` for `transcript_path`.
+Codex matches plain tool names and `|`-separated names exactly. Other patterns use regular expressions. The `apply_patch` tool also matches the `Edit` and `Write` aliases. Hooks receive Codex JSON on stdin with `session_id`, `cwd`, `hook_event_name`, `tool_name`, `tool_input`, `tool_use_id`, and `permission_mode`. The bridge supplies `null` for `transcript_path`, for `agent_transcript_path` on `SubagentStop`, and for `last_assistant_message` on `Stop` and `SubagentStop` when no reply is available.
 
 ## Compatibility
 
@@ -446,10 +446,7 @@ not control.
   session, as in Claude; in settings files and agent frontmatter it is ignored.
 - Tool events fired inside a subagent (child session) carry `agent_id` (the
   child session ID) and `agent_type`.
-- On V2, Stop/SubagentStop hooks receive `last_assistant_message`, the
-  text of the reply that just finished. It is omitted when the turn did not end
-  in a finished text reply. V1 does not provide it. `transcript_path` stays
-  empty.
+- On V2, Stop/SubagentStop hooks receive `last_assistant_message`, the text of the reply that just ended, including one cut off by the output limit. When there is no such reply, and always on V1, Claude hooks get no such field and Codex hooks get `null`. `transcript_path` stays empty.
 - Unloading the plugin kills running command hooks (their process group),
   including `async` ones. The V2 tool hook API exposes no per-call abort
   signal, so interrupting a turn does not cancel a running `PreToolUse` hook;

@@ -669,13 +669,22 @@ export async function setup(
 
   /** Text of the reply the session just finished, or undefined without one. */
   async function finalReply(sessionID: string): Promise<string | undefined> {
-    const messages = await ctx.session.context?.({ sessionID }).catch(() => undefined);
+    let result: unknown;
+    try {
+      result = await ctx.session.context?.({ sessionID });
+    } catch {
+      return undefined;
+    }
+    const messages = Array.isArray(result) ? result : object(result).data;
     // Only the newest message counts: an older reply belongs to an earlier turn.
     const last = object(Array.isArray(messages) ? messages.at(-1) : undefined);
-    if (last.type !== "assistant" || last.finish !== "stop" || last.error) return undefined;
+    if (last.type !== "assistant" || last.error) return undefined;
+    // A reply that hit the output limit is still the turn's final text.
+    if (last.finish !== "stop" && last.finish !== "length") return undefined;
     const text = (Array.isArray(last.content) ? last.content : [])
       .filter((part) => stringField(part, "type") === "text")
       .map((part) => stringField(part, "text") ?? "")
+      .filter((part) => part.length > 0)
       .join("\n\n");
     return text.trim().length > 0 ? text : undefined;
   }
