@@ -112,8 +112,10 @@ user can read.
 
 ## Data handling
 
-- Hook payloads contain tool inputs, prompt text, and session identifiers.
-  They are sent to the hook process or HTTP endpoint by design.
+- Hook payloads contain tool inputs and responses, prompt text, the final
+  assistant reply (V2 Stop/SubagentStop), and session identifiers. They are
+  sent to the hook process or HTTP endpoint, and by prompt hooks to the
+  configured model, by design.
 - `trace` is opt-in. Trace records contain event, source, handler type, status,
   exit code, duration and a redacted one-line message. They do not contain
   payloads or full command text.

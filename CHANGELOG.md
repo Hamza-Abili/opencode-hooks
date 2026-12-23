@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.5.0
+
+Claude and Codex fidelity release with contributions from @aaron13100 (#31,
+#32, #33, #34). Some changes alter which hooks run; read "Behaviour changes"
+before upgrading.
+
+- On V2, `Stop` and `SubagentStop` hooks receive `last_assistant_message`, the
+  text of the reply that just ended, in both the Claude and Codex dialects
+  (#33, #34). It is read through `session.context` only when a hook listens
+  for the event, and empty text parts are skipped. When the newest message is
+  not a finished assistant text reply, Claude hooks get no field and Codex
+  hooks get `null`, so a hook never gets an older reply. V1 does not provide
+  the text; its Codex hooks get `null`.
+- Codex `SubagentStop` payloads carry `agent_transcript_path: null`, which
+  Codex documents as nullable; Claude payloads still omit it (#34).
+- Claude Code 2.1.63 renamed the `Task` tool to `Agent` and kept `Task` as an
+  alias. Claude matchers and `if` rules now accept both names on subagent
+  calls; Claude payloads still report `tool_name: "Task"`. Subagent types are
+  case-sensitive and OpenCode's built-in ones are lowercase, so write
+  `Agent(explore)` (#32).
+- The StopFailure payload test waits for the hook file's content instead of
+  its existence, which fixes a flake on loaded machines (#31).
+- `SECURITY.md` lists tool responses and the final assistant reply among the
+  data hook payloads carry, and notes that prompt hooks send the payload to
+  the configured model.
+
+Behaviour changes:
+
+- A matcher or `if` rule naming `Agent` now runs on subagent calls (#32).
+- `subagent_type` alone decides an `Agent(...)` or `Task(...)` rule (#32). An
+  exact or prefix type rule such as `Task(explore)` now matches that subagent
+  type (in 0.4.0 it never matched), and a wildcard rule such as
+  `Task(*security*)` no longer matches prompt or description text.
+- A regex matcher that excludes only one of the names, such as `^(?!Task$)`,
+  now matches through the other and runs the hook (#32).
+- On V2, a turn that still hits the output limit after OpenCode's automatic
+  continuations reaches `StopFailure` as `max_output_tokens` (V2 reports the
+  `output-limit` error type) instead of `unknown`, so `max_output_tokens`
+  matchers now run.
+
 ## 0.4.0
 
 Security and Claude-fidelity release from a full audit. Several fixes change
