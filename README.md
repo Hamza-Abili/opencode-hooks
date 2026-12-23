@@ -446,9 +446,10 @@ not control.
   session, as in Claude; in settings files and agent frontmatter it is ignored.
 - Tool events fired inside a subagent (child session) carry `agent_id` (the
   child session ID) and `agent_type`.
-- `last_assistant_message` is not provided on Stop/SubagentStop: neither host
-  API exposes the final assistant text at idle time without reading the
-  message store. `transcript_path` stays empty.
+- On V2, Stop/SubagentStop hooks receive `last_assistant_message`, the
+  text of the reply that just finished. It is omitted when the turn did not end
+  in a finished text reply. V1 does not provide it. `transcript_path` stays
+  empty.
 - Unloading the plugin kills running command hooks (their process group),
   including `async` ones. The V2 tool hook API exposes no per-call abort
   signal, so interrupting a turn does not cancel a running `PreToolUse` hook;

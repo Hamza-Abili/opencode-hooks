@@ -64,6 +64,7 @@ interface V2Context {
       options?: Json
     ): Promise<Disposable>;
     get(input: { sessionID: string }): Promise<{ parentID?: string; agent?: string }>;
+    context?(input: { sessionID: string }): Promise<unknown>;
     synthetic(input: { sessionID: string; text: string }): Promise<unknown>;
     interrupt(input: { sessionID: string; resume?: boolean }): Promise<unknown>;
     prompt(input: Json): Promise<unknown>;
@@ -666,6 +667,19 @@ export async function setup(
     }
   });
 
+  /** Text of the reply the session just finished, or undefined without one. */
+  async function finalReply(sessionID: string): Promise<string | undefined> {
+    const messages = await ctx.session.context?.({ sessionID }).catch(() => undefined);
+    // Only the newest message counts: an older reply belongs to an earlier turn.
+    const last = object(Array.isArray(messages) ? messages.at(-1) : undefined);
+    if (last.type !== "assistant" || last.finish !== "stop" || last.error) return undefined;
+    const text = (Array.isArray(last.content) ? last.content : [])
+      .filter((part) => stringField(part, "type") === "text")
+      .map((part) => stringField(part, "text") ?? "")
+      .join("\n\n");
+    return text.trim().length > 0 ? text : undefined;
+  }
+
   // Stop / SubagentStop -----------------------------------------------------
   await register("experimental.idle", async (event) => {
     const sessionID = typeof event.sessionID === "string" ? event.sessionID : "";
@@ -682,6 +696,11 @@ export async function setup(
       ? subagentPayload(eventName, stopScope, directory, sessionID, agent)
       : stopPayload(eventName, stopScope, directory, current.stopActive);
     if (isChild) payload.stop_hook_active = current.stopActive;
+    // Reading the session costs a host call, so do it only when a hook will run.
+    if (runtime.hasEvent(eventName) || runtime.hasEvent(eventName, "codex")) {
+      const reply = await finalReply(sessionID);
+      if (reply !== undefined) payload.last_assistant_message = reply;
+    }
     const result = await runHooks(
       runtime,
       eventName,
