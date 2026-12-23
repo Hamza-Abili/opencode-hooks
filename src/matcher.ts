@@ -841,10 +841,10 @@ export function matchesIf(
   if (paths.length > 0) return paths.some((path) => pathRuleMatches(pattern, path, context));
   if (FILE_TOOLS.has(ruleTool)) return true;
 
-  // `Agent(Explore)` names the subagent type.
+  // `Agent(Explore)` names the subagent type, so prompt text never decides it.
   if (SUBAGENT_TOOL_NAMES.includes(ruleTool)) {
     const agent = stringField(input, ["subagent_type"]);
-    if (agent !== undefined && globMatch(pattern, agent)) return true;
+    if (agent !== undefined) return globMatch(pattern, agent);
   }
 
   const url = stringField(input, ["url"]);

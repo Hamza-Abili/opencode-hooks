@@ -437,6 +437,7 @@ not control.
   Symlinks are not resolved and `!` negation is not supported. As in Claude,
   an `Edit(...)` rule applies to every file-editing tool (`Edit`, `Write`,
   `MultiEdit`, `NotebookEdit`); `Write(...)` matches only `Write`.
+- Claude matchers and `if` rules accept both `Agent` and `Task` for subagent calls; the payload reports `tool_name: "Task"`. Subagent types are case-sensitive and OpenCode's built-in ones are lowercase, so write `Agent(explore)`, not `Agent(Explore)`.
 - Patch tools (V2 `patch`, V1 `apply_patch`) run Claude tool hooks once per
   file: `Add File` is a `Write`, `Update`/`Delete`/`Move to` are `Edit`s with
   an absolute `file_path`. A deny on any file denies the whole patch;
