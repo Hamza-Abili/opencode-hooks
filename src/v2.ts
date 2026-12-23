@@ -679,7 +679,8 @@ export async function setup(
     // Only the newest message counts: an older reply belongs to an earlier turn.
     const last = object(Array.isArray(messages) ? messages.at(-1) : undefined);
     if (last.type !== "assistant" || last.error) return undefined;
-    // A reply that hit the output limit is still the turn's final text.
+    // OpenCode 2.2.1-2.6.7 continue a reply cut off by the output limit instead
+    // of going idle; a host that stops there still gets the newest reply.
     if (last.finish !== "stop" && last.finish !== "length") return undefined;
     const text = (Array.isArray(last.content) ? last.content : [])
       .filter((part) => stringField(part, "type") === "text")

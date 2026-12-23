@@ -595,6 +595,9 @@ describe("P2-4 / P2-6: payload field names", () => {
     });
     expect(stopFailureType({ name: "ProviderAuthError" })).toBe("authentication_failed");
     expect(stopFailureType({ name: "MessageOutputLengthError" })).toBe("max_output_tokens");
+    expect(stopFailureType({ type: "output-limit", message: "Response still truncated" })).toBe(
+      "max_output_tokens"
+    );
     expect(stopFailureType({ name: "APIError", data: { statusCode: 503 } })).toBe("server_error");
     expect(stopFailureType({ name: "Weird" })).toBe("unknown");
   });

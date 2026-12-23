@@ -159,9 +159,8 @@ export function stopFailureType(error: Record<string, unknown>): string {
         : undefined;
   if (status === 429 || raw.includes("rate")) return "rate_limit";
   if (raw.includes("auth") || status === 401 || status === 403) return "authentication_failed";
-  if (raw.includes("outputlength") || raw.includes("output-length") || raw.includes("length")) {
-    return "max_output_tokens";
-  }
+  // V1 names it `MessageOutputLengthError`; V2 reports the type `output-limit`.
+  if (raw.includes("length") || raw.includes("output-limit")) return "max_output_tokens";
   if (raw.includes("model") && raw.includes("not")) return "model_not_found";
   if (status !== undefined && status >= 500) return "server_error";
   if (status !== undefined && status >= 400) return "invalid_request";

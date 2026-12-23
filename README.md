@@ -447,7 +447,13 @@ not control.
   session, as in Claude; in settings files and agent frontmatter it is ignored.
 - Tool events fired inside a subagent (child session) carry `agent_id` (the
   child session ID) and `agent_type`.
-- On V2, Stop/SubagentStop hooks receive `last_assistant_message`, the text of the reply that just ended, including one cut off by the output limit. When there is no such reply, and always on V1, Claude hooks get no such field and Codex hooks get `null`. `transcript_path` stays empty.
+- On V2, Stop/SubagentStop hooks receive `last_assistant_message`, the text of
+  the reply that just ended. When there is no such reply, and always on V1,
+  Claude hooks get no such field and Codex hooks get `null`. OpenCode
+  continues a reply cut off by the output limit, so the hook gets the last
+  continuation's text; if the limit is still hit after two continuations, the
+  turn ends in `StopFailure` with `max_output_tokens` instead.
+  `transcript_path` stays empty (`null` for Codex).
 - Unloading the plugin kills running command hooks (their process group),
   including `async` ones. The V2 tool hook API exposes no per-call abort
   signal, so interrupting a turn does not cancel a running `PreToolUse` hook;
