@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, stat, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { HookHandler, HookSource, Host, Options } from "./types.ts";
+import { runsInBackground } from "./types.ts";
 import { firstLine, redact, sha256, writeFileAtomic } from "./util.ts";
 
 /**
@@ -37,7 +38,7 @@ function fingerprintPayload(handler: HookHandler): unknown {
         shell: handler.shell ?? null,
         if: handler.if ?? null,
         onFailure: handler.onFailure ?? null,
-        async: handler.async === true,
+        async: runsInBackground(handler),
       };
     case "http":
       return {

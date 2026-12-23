@@ -37,6 +37,16 @@ describe("parseSettingsHooks", () => {
     });
   });
 
+  test("keeps asyncRewake only when it is true", () => {
+    const hook = (asyncRewake: unknown) => ({ type: "command", command: "true", asyncRewake });
+    const parsed = parseSettingsHooks(
+      { hooks: { PreToolUse: [{ hooks: [hook(true), hook("true")] }] } },
+      "settings.json"
+    );
+    const hooks = parsed.entries[0]?.group.hooks as readonly { asyncRewake?: boolean }[];
+    expect(hooks.map((entry) => entry.asyncRewake)).toEqual([true, undefined]);
+  });
+
   test("settings without hooks parse silently, malformed hooks still warn", () => {
     const permissionsOnly = parseSettingsHooks({ permissions: { allow: [] } }, "settings.json");
     expect(permissionsOnly.entries).toHaveLength(0);

@@ -43,6 +43,11 @@ describe("hookFingerprint", () => {
     const base = hookFingerprint(a, command, "PreToolUse");
     expect(hookFingerprint(a, blocking, "PreToolUse")).not.toBe(base);
     expect(hookFingerprint(a, asyncHook, "PreToolUse")).not.toBe(base);
+    // `asyncRewake` alone also runs in the background, where the hook can no longer block.
+    const rewake = handler({ type: "command", command: "echo ok", asyncRewake: true });
+    expect(hookFingerprint(a, rewake, "PreToolUse")).toBe(
+      hookFingerprint(a, asyncHook, "PreToolUse")
+    );
   });
 
   test("ignores presentation-only fields", () => {
