@@ -63,6 +63,16 @@ describe("matchesIf", () => {
     expect(matchesIf("Bash(git push *)", "Bash", { command: "git push" })).toBe(true);
   });
 
+  test("Agent and Task rules both match a subagent call and its type", () => {
+    const input = { subagent_type: "Explore", prompt: "x", description: "y" };
+    for (const tool of ["Agent", "Task"]) {
+      expect(matchesIf(`${tool}(*)`, "Task", input)).toBe(true);
+      expect(matchesIf(`${tool}(Explore)`, "Task", input)).toBe(true);
+      expect(matchesIf(`${tool}(Plan)`, "Task", input)).toBe(false);
+    }
+    expect(matchesIf("Agent(*)", "Bash", { command: "ls" })).toBe(false);
+  });
+
   test("runs the hook when a dynamic command is uncertain", () => {
     expect(matchesIf("Bash(git push *)", "Bash", { command: "echo $(date)" })).toBe(true);
     expect(matchesIf("Bash(git:*)", "Bash", { command: "$GIT status" })).toBe(true);
