@@ -1068,13 +1068,13 @@ describe("V2 adapter audit regressions", () => {
         },
       ]
     );
+    // The shell creates the file empty before `cat` fills it, so wait for content.
     let text: string | undefined;
-    for (let attempt = 0; attempt < 40 && text === undefined; attempt += 1) {
+    for (let attempt = 0; attempt < 160 && !text; attempt += 1) {
       await tick(25);
       text = await readTextFile(join(directory, "failure.json"));
     }
-    const payload = JSON.parse(text ?? "{}");
-    expect(payload).toMatchObject({
+    expect(JSON.parse(text || "{}")).toMatchObject({
       error: "rate_limit",
       error_details: "slow down",
       error_type: "provider.rate-limit",
