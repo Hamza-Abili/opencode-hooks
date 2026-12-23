@@ -32,6 +32,24 @@ function cmd(script: string, overrides: Partial<HookHandler> = {}): HookHandler 
 
 const scope = { sessionID: "ses_1" };
 
+describe("HookRuntime matchers", () => {
+  test.each([
+    ["Agent", 1],
+    ["Task", 1],
+    ["^Agent$", 1],
+    ["Agent|Task", 1],
+    ["Bash", 0],
+  ] as const)("a %s matcher runs %i hook(s) on a subagent call", async (matcher, count) => {
+    const hooks = [cmd("true")];
+    const sources = [
+      source([{ event: "PreToolUse", group: { matcher, hooks } }], { trustedByDefault: true }),
+    ];
+    const { runtime } = await setup(sources);
+    const payload = { tool_name: "Task", tool_input: { subagent_type: "explore" } };
+    expect((await runtime.run("PreToolUse", payload, scope)).results).toHaveLength(count);
+  });
+});
+
 describe("HookRuntime decisions", () => {
   test("PreToolUse deny blocks the call", async () => {
     const { runtime } = await setup([

@@ -4,7 +4,7 @@ import { matchesCodexTool } from "./codex/matcher.ts";
 import { mergeCodexDecisions, parseCodexCommandOutput } from "./codex/output.ts";
 import { runCommand } from "./exec.ts";
 import { runHttp } from "./http.ts";
-import { isToolEvent, type MatchContext, matchesIf, matchesTool } from "./matcher.ts";
+import { isToolEvent, type MatchContext, matchesIf, matchesTool, toolNames } from "./matcher.ts";
 import {
   type DecisionInput,
   mergeDecisions,
@@ -286,6 +286,7 @@ export class HookRuntime {
     if (this.input.options.disabledEvents.includes(event)) return [];
     const toolName = typeof payload.tool_name === "string" ? payload.tool_name : undefined;
     const value = matcherValue(event, payload);
+    const names = value === undefined ? [] : isToolEvent(event) ? toolNames(value) : [value];
     const output: Execution[] = [];
     for (const source of this.input.sources) {
       if (dialectOf(source) !== dialect) continue;
@@ -296,7 +297,7 @@ export class HookRuntime {
           value !== undefined &&
           !(dialect === "codex"
             ? matchesCodexTool(entry.group.matcher, value)
-            : matchesTool(entry.group.matcher, value))
+            : names.some((name) => matchesTool(entry.group.matcher, name)))
         ) {
           continue;
         }

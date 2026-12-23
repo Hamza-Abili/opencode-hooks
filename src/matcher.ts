@@ -4,6 +4,14 @@ import { posix } from "node:path";
 const EXACT_MATCHER = /^[A-Za-z0-9_\-, |]+$/;
 const IF_RULE = /^([A-Za-z][A-Za-z0-9_]*)\s*\((.*)\)$/s;
 
+/** Claude Code 2.1.63 renamed `Task` to `Agent` and kept `Task` as an alias. */
+const SUBAGENT_TOOL_NAMES: readonly string[] = ["Task", "Agent"];
+
+/** Every name a Claude matcher or `if` rule may use for a tool. */
+export function toolNames(toolName: string): readonly string[] {
+  return SUBAGENT_TOOL_NAMES.includes(toolName) ? SUBAGENT_TOOL_NAMES : [toolName];
+}
+
 /** Claude matcher semantics: exact strings (optionally `|`/`,` separated) or a regex. */
 export function matchesTool(matcher: string | undefined, toolName: string): boolean {
   if (matcher === undefined || matcher === "" || matcher === "*") return true;
@@ -821,7 +829,7 @@ export function matchesIf(
   const pattern = parsed[2] ?? "";
   // Claude: `Edit` rules apply to every built-in tool that edits files.
   const editFamily = ruleTool === "Edit" && EDIT_TOOLS.has(toolName);
-  if (ruleTool !== toolName && !editFamily) return false;
+  if (!toolNames(toolName).includes(ruleTool) && !editFamily) return false;
   if (pattern === "" || pattern === "*") return true;
 
   if (ruleTool === "Bash" || ruleTool === "PowerShell") {
@@ -832,6 +840,12 @@ export function matchesIf(
   const paths = filePaths(input);
   if (paths.length > 0) return paths.some((path) => pathRuleMatches(pattern, path, context));
   if (FILE_TOOLS.has(ruleTool)) return true;
+
+  // `Agent(Explore)` names the subagent type, so prompt text never decides it.
+  if (SUBAGENT_TOOL_NAMES.includes(ruleTool)) {
+    const agent = stringField(input, ["subagent_type"]);
+    if (agent !== undefined) return globMatch(pattern, agent);
+  }
 
   const url = stringField(input, ["url"]);
   if (url !== undefined) return globMatch(pattern, url);
