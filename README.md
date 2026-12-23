@@ -441,6 +441,11 @@ not control.
   calls; the Claude payload reports `tool_name: "Task"`. Subagent types are
   case-sensitive and OpenCode's built-in ones are lowercase, so write
   `Agent(explore)`, not `Agent(Explore)`.
+- On V2, MCP tools reach hooks as `mcp__<server>__<tool>`; `PreToolUse` and
+  `PostToolUse` also do for calls made from code mode. Characters OpenCode replaces in a server name are replaced here
+  too: tools of `my.server` are `mcp__my_server__<tool>`. V1 passes
+  OpenCode's own name (`<server>_<tool>`), and so do V2 tools of a server that
+  is not in OpenCode's MCP list.
 - Patch tools (V2 `patch`, V1 `apply_patch`) run Claude tool hooks once per
   file: `Add File` is a `Write`, `Update`/`Delete`/`Move to` are `Edit`s with
   an absolute `file_path`. A deny on any file denies the whole patch;
