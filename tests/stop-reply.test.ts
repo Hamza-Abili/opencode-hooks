@@ -6,17 +6,21 @@ import { setupContext } from "./v2-host.ts";
 type Json = Record<string, unknown>;
 
 /** Claude and Codex hooks that save their payload, and a session with a given history. */
-async function stopHost(sessionContext: () => unknown, events: readonly string[]) {
-  const hooksFor = (file: string) => ({
+async function stopHost(
+  sessionContext: () => unknown,
+  events: readonly string[],
+  codexEvents: readonly string[] = events
+) {
+  const hooksFor = (file: string, names: readonly string[]) => ({
     hooks: Object.fromEntries(
-      events.map((event) => [event, [{ hooks: [{ type: "command", command: `cat > ${file}` }] }]])
+      names.map((event) => [event, [{ hooks: [{ type: "command", command: `cat > ${file}` }] }]])
     ),
   });
   const { fake, directory } = await setupContext(
-    hooksFor("claude.json"),
+    hooksFor("claude.json", events),
     [],
     { trust: "all", dialects: ["claude-code", "codex"], codexSources: [".codex"] },
-    hooksFor("codex.json")
+    hooksFor("codex.json", codexEvents)
   );
   const reads: string[] = [];
   (fake.ctx.session as Json).context = ({ sessionID }: { sessionID: string }) => {
@@ -99,6 +103,29 @@ describe("last_assistant_message on V2", () => {
     expect(claude.hook_event_name).toBe("Stop");
     expect(claude).not.toHaveProperty("last_assistant_message");
     expect(codex.last_assistant_message).toBeNull();
+  });
+
+  test("Codex SubagentStop hooks get null when the child has no reply", async () => {
+    const newest = { type: "user", text: "again" };
+    const host = await stopHost(async () => [reply, newest], ["SubagentStop"]);
+    const { claude, codex } = await host.stop("child");
+    expect(claude).not.toHaveProperty("last_assistant_message");
+    expect(codex).toMatchObject({
+      hook_event_name: "SubagentStop",
+      last_assistant_message: null,
+      agent_transcript_path: null,
+    });
+    expect(host.reads).toEqual(["child"]);
+  });
+
+  test("a Codex-only Stop hook still gets the reply", async () => {
+    const host = await stopHost(async () => [reply], [], ["Stop"]);
+    const { codex } = await host.stop("root");
+    expect(codex).toMatchObject({
+      hook_event_name: "Stop",
+      last_assistant_message: "first\n\nlast",
+    });
+    expect(host.reads).toEqual(["root"]);
   });
 
   test("the session is not read when no hook listens for the event", async () => {

@@ -5,6 +5,7 @@ import { runHooks } from "../src/bridge.ts";
 import { matchesCodexTool } from "../src/codex/matcher.ts";
 import { mergeCodexDecisions, parseCodexCommandOutput } from "../src/codex/output.ts";
 import { parseCodexHooksFile } from "../src/codex/parse.ts";
+import { codexize } from "../src/codex/payload.ts";
 import { discoverCodex } from "../src/codex/sources.ts";
 import { HookRuntime } from "../src/runtime.ts";
 import { codexToolInput, codexToolName, codexUpdatedInput } from "../src/tools.ts";
@@ -374,6 +375,26 @@ describe("Codex matcher and tools", () => {
       command: "echo safe",
     });
     expect(codexUpdatedInput("apply_patch", { command: "x" }, { path: "a" })).toBeUndefined();
+  });
+
+  test("payloads carry the nullable fields Codex documents for each event", () => {
+    const stop = { session_id: "s", transcript_path: "", hook_event_name: "Stop" };
+    expect(codexize(stop)).toEqual({
+      ...stop,
+      transcript_path: null,
+      last_assistant_message: null,
+    });
+    expect(codexize({ ...stop, last_assistant_message: "done" }).last_assistant_message).toBe(
+      "done"
+    );
+    expect(codexize({ ...stop, hook_event_name: "SubagentStop" })).toMatchObject({
+      last_assistant_message: null,
+      agent_transcript_path: null,
+    });
+    const prompt = codexize({ ...stop, hook_event_name: "UserPromptSubmit" });
+    expect(prompt.transcript_path).toBeNull();
+    expect(prompt).not.toHaveProperty("last_assistant_message");
+    expect(prompt).not.toHaveProperty("agent_transcript_path");
   });
 });
 
