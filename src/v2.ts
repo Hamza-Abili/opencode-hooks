@@ -15,7 +15,6 @@ import {
   withAgent,
 } from "./payload.ts";
 import { HookRuntime } from "./runtime.ts";
-import { SessionContext } from "./session-context.ts";
 import { discover } from "./sources.ts";
 import {
   DOCTOR_COMMAND,
@@ -40,6 +39,7 @@ import {
 } from "./tools.ts";
 import type { AdapterEnvironment, Host, ModelRef, RunScope, SkillLike } from "./types.ts";
 import { redact } from "./util.ts";
+import { compactTrigger, eventMessageID, V2SessionContext } from "./v2-compaction.ts";
 
 type Json = Record<string, unknown>;
 
@@ -97,14 +97,7 @@ interface Tracked {
   /** Text of the last Stop continuation we injected; not a user prompt. */
   synthetic?: string;
   /** SessionStart context for the system prompt. */
-  readonly context: SessionContext;
-  /** Message ID of the compaction that is running. */
-  compactionID?: string;
-}
-
-/** ID OpenCode gives the message that an event creates. */
-function eventMessageID(eventID: string | undefined): string | undefined {
-  return eventID?.replace(/^evt_/, "msg_");
+  readonly context: V2SessionContext;
 }
 
 interface PendingPermission {
@@ -255,19 +248,31 @@ export async function setup(
   debug("sources", discovery.sources.length, "trust", options.trust);
   await runtime.prefetchTrust();
 
+  const status = (message: string) => host.status?.(message);
+  const hasHooks = (event: "PreCompact" | "SessionStart") =>
+    runtime.hasEvent(event) || runtime.hasEvent(event, "codex");
   const disposables: Disposable[] = [];
   const controller = new AbortController();
   const sessions = new Map<string, Tracked>();
 
+  const now = () => host.now?.() ?? Date.now(); // allow-direct-time: fallback without a host clock
   const tracked = (sessionID: string): Tracked => {
     const current = sessions.get(sessionID);
     if (current !== undefined) return current;
-    const created: Tracked = {
-      started: false,
-      context: new SessionContext(),
-      stopActive: false,
-      skills: new Set(),
-    };
+    const context = new V2SessionContext({
+      now,
+      status,
+      read: () => readSession(sessionID),
+      run: () => {
+        const run = startSession(sessionID, "compact").then(({ decision }) => {
+          for (const message of decision.systemMessages) host.status?.(message);
+          return decision.additionalContext;
+        });
+        quiet(run);
+        return run;
+      },
+    });
+    const created: Tracked = { started: false, context, stopActive: false, skills: new Set() };
     sessions.set(sessionID, created);
     return created;
   };
@@ -456,14 +461,7 @@ export async function setup(
     const contexts: string[] = [];
     if (!current.started) {
       current.started = true;
-      const sessionScope = scopeFor(sessionID);
-      const startPayload = sessionStartPayload("SessionStart", sessionScope, directory, "startup");
-      const started = await runHooks(
-        runtime,
-        "SessionStart",
-        { claude: startPayload, codex: startPayload },
-        sessionScope
-      );
+      const started = await startSession(sessionID, "startup");
       for (const message of started.decision.systemMessages) host.status?.(message);
       if (started.decision.stop) {
         throw new Error(started.decision.stopReason ?? "stopped by hook");
@@ -686,17 +684,17 @@ export async function setup(
   });
 
   // SessionStart context ----------------------------------------------------
-  /** Run the SessionStart hooks of a session that made a request without a prompt. */
-  const startSession = (sessionID: string) => {
-    const sessionScope = scopeFor(sessionID);
-    const startPayload = sessionStartPayload("SessionStart", sessionScope, directory, "startup");
-    return runHooks(
-      runtime,
-      "SessionStart",
-      { claude: startPayload, codex: startPayload },
-      sessionScope
-    );
-  };
+  /** Run the SessionStart hooks. After a compaction, Claude injects their context again. */
+  function startSession(sessionID: string, source: "startup" | "compact") {
+    const scope = scopeFor(sessionID);
+    const payload = sessionStartPayload("SessionStart", scope, directory, source);
+    return runHooks(runtime, "SessionStart", { claude: payload, codex: payload }, scope);
+  }
+
+  /** The messages of a session, from its newest compaction on. */
+  async function readSession(sessionID: string): Promise<unknown> {
+    return ctx.session.context?.({ sessionID });
+  }
 
   await register("context", async (event) => {
     const sessionID = typeof event.sessionID === "string" ? event.sessionID : "";
@@ -712,7 +710,10 @@ export async function setup(
         event.system.push({ type: "text", text: contextBlock(context) });
       }
     };
-    const starting = current.started ? undefined : startSession(sessionID);
+    if (ctx.session.context !== undefined && hasHooks("SessionStart")) {
+      await current.context.follow();
+    }
+    const starting = current.started ? undefined : startSession(sessionID, "startup");
     if (starting !== undefined) {
       current.started = true;
       // Requests can overlap, so all wait for this run.
@@ -730,34 +731,12 @@ export async function setup(
   });
 
   // PreCompact --------------------------------------------------------------
-  /**
-   * The `compaction` hook carries no reason, so read it from the running
-   * compaction message. A summary prepared ahead has no message of its own.
-   */
-  async function compactTrigger(sessionID: string): Promise<"manual" | "auto"> {
-    // Reading the session costs a host call, so do it only when a hook will run.
-    if (!runtime.hasEvent("PreCompact") && !runtime.hasEvent("PreCompact", "codex")) return "auto";
-    let cause = "no message list";
-    try {
-      const result = await ctx.session.context?.({ sessionID });
-      const messages = Array.isArray(result) ? result : object(result).data;
-      if (Array.isArray(messages)) {
-        const running = messages
-          .map(object)
-          .findLast((message) => message.type === "compaction" && message.status === "running");
-        return running?.reason === "manual" ? "manual" : "auto";
-      }
-    } catch (error) {
-      cause = error instanceof Error ? error.message : String(error);
-    }
-    host.status?.(`PreCompact reports "auto", the session could not be read (${cause})`);
-    return "auto";
-  }
-
   await register("compaction", async (event) => {
     const sessionID = typeof event.sessionID === "string" ? event.sessionID : "";
     if (sessionID.length === 0) return;
-    const trigger = await compactTrigger(sessionID);
+    const trigger = hasHooks("PreCompact")
+      ? await compactTrigger(() => readSession(sessionID), status)
+      : "auto";
     const compactScope = scopeFor(sessionID);
     const compactBody = compactPayload("PreCompact", compactScope, directory, trigger);
     const result = await runHooks(
@@ -848,22 +827,6 @@ export async function setup(
     current.stopActive = false;
   });
 
-  /** IDs of the newest compaction and the messages after it, or undefined if unreadable. */
-  async function messageIDs(sessionID: string): Promise<ReadonlySet<string> | undefined> {
-    let cause = "no message list";
-    try {
-      const result = await ctx.session.context?.({ sessionID });
-      const messages = Array.isArray(result) ? result : object(result).data;
-      if (Array.isArray(messages)) {
-        return new Set(messages.flatMap((message) => stringField(message, "id") ?? []));
-      }
-    } catch (error) {
-      cause = error instanceof Error ? error.message : String(error);
-    }
-    host.status?.(`Undo keeps the SessionStart context, the session could not be read (${cause})`);
-    return undefined;
-  }
-
   // Async lifecycle events --------------------------------------------------
   const eventDomain = ctx.event;
   if (eventDomain !== undefined) {
@@ -878,7 +841,6 @@ export async function setup(
           "session.compaction.started",
           "session.compaction.ended",
           "session.compaction.failed",
-          "session.revert.committed",
           "session.execution.failed",
           "session.skill.activated",
         ],
@@ -929,8 +891,7 @@ export async function setup(
           if (object(data.location).directory === directory) continue;
           // The other folder has its own copy of this plugin. If the session comes
           // back, what this copy kept can be older than the last compaction.
-          const moved = tracked(sessionID);
-          moved.context.clear();
+          tracked(sessionID).context.clear();
           continue;
         }
         if (event.type === "permission.asked") {
@@ -953,16 +914,12 @@ export async function setup(
           continue;
         }
         if (event.type === "session.compaction.started") {
-          tracked(sessionID).compactionID =
-            stringField(data, "inputID") ?? eventMessageID(event.id);
+          const id = stringField(data, "inputID") ?? eventMessageID(event.id);
+          tracked(sessionID).context.running(id);
           continue;
         }
         if (event.type === "session.compaction.failed") {
-          tracked(sessionID).compactionID = undefined;
-          continue;
-        }
-        if (event.type === "session.revert.committed") {
-          tracked(sessionID).context.undone(() => messageIDs(sessionID));
+          tracked(sessionID).context.running(undefined);
           continue;
         }
         if (event.type === "session.compaction.ended") {
@@ -977,27 +934,7 @@ export async function setup(
           quiet(
             runHooks(runtime, "PostCompact", { claude: summarized, codex: compacted }, compactScope)
           );
-          const compactStart = sessionStartPayload(
-            "SessionStart",
-            compactScope,
-            directory,
-            "compact"
-          );
-          // Claude re-injects SessionStart(compact) context after compaction. The
-          // `context` hook adds it to every model request until the next one.
-          const run = runHooks(
-            runtime,
-            "SessionStart",
-            { claude: compactStart, codex: compactStart },
-            compactScope
-          ).then((started) => {
-            for (const message of started.decision.systemMessages) host.status?.(message);
-            return started.decision.additionalContext;
-          });
-          quiet(run);
-          const session = tracked(sessionID);
-          session.context.compacted(run, session.compactionID ?? eventMessageID(event.id));
-          session.compactionID = undefined;
+          quiet(tracked(sessionID).context.ended(event.id));
           continue;
         }
         if (event.type === "session.execution.failed") {

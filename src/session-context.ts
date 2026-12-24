@@ -7,6 +7,9 @@ interface Entry {
   readonly context: Promise<readonly string[]>;
 }
 
+/** How many entries an undo can go back to. */
+const KEPT_ENTRIES = 32;
+
 /**
  * OpenCode builds the system prompt anew for every model request, so the context
  * is added to each one. A compaction replaces what came before it. Undoing the
@@ -14,7 +17,6 @@ interface Entry {
  */
 export class SessionContext {
   #entries: readonly Entry[] = [];
-  #undoing: Promise<void> = Promise.resolve();
 
   /** Keep the context of a `startup` run. A failed run has none. */
   startup(context: Promise<readonly string[]>): void {
@@ -31,21 +33,16 @@ export class SessionContext {
     this.#entries = this.#entries.filter((entry) => entry.compaction !== compaction);
   }
 
-  /**
-   * Messages were undone, and the host does not name them. `read` gives the messages
-   * left since the newest compaction left, or undefined if it cannot tell. It must
-   * not reject. Requests wait for it.
-   */
-  undone(read: () => Promise<ReadonlySet<string> | undefined>): void {
-    // A compaction that ends in the meantime is not part of this undo.
-    const known = this.#entries.flatMap(({ compaction }) => compaction ?? []);
-    if (known.length === 0) return;
-    this.#undoing = this.#undoing.then(async () => {
-      const left = await read();
-      if (left === undefined) return;
-      const newest = known.findLastIndex((compaction) => left.has(compaction));
-      for (const compaction of known.slice(newest + 1)) this.removed(compaction);
-    });
+  /** Whether the hooks for this compaction have run, or are running. */
+  has(compaction: string): boolean {
+    return this.#entries.some((entry) => entry.compaction === compaction);
+  }
+
+  /** The session now starts at this compaction, or at none. Later ones were undone. */
+  startsAt(compaction: string | undefined): void {
+    const known = this.#entries.flatMap((entry) => entry.compaction ?? []);
+    const newest = compaction === undefined ? -1 : known.lastIndexOf(compaction);
+    for (const undone of known.slice(newest + 1)) this.removed(undone);
   }
 
   clear(): void {
@@ -53,13 +50,13 @@ export class SessionContext {
   }
 
   /** The context for the next model request, one item for each hook run. */
-  async current(): Promise<ReadonlyArray<readonly string[]>> {
-    await this.#undoing;
+  current(): Promise<ReadonlyArray<readonly string[]>> {
     const last = this.#entries.findLastIndex(({ afterCompaction }) => afterCompaction);
     return Promise.all(this.#entries.slice(Math.max(last, 0)).map(({ context }) => context));
   }
 
   #add(entry: Entry): void {
-    this.#entries = [...this.#entries, { ...entry, context: entry.context.catch(() => []) }];
+    const added = { ...entry, context: entry.context.catch(() => []) };
+    this.#entries = [...this.#entries, added].slice(-KEPT_ENTRIES);
   }
 }
