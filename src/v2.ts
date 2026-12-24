@@ -34,6 +34,7 @@ import {
   hasFixedHookName,
   opencodeToolInput,
   renderToolOutput,
+  toolCwd,
   toolResponsePreview,
 } from "./tools.ts";
 import type { AdapterEnvironment, Host, ModelRef, RunScope, SkillLike } from "./types.ts";
@@ -101,6 +102,7 @@ interface Tracked {
 interface PendingPermission {
   readonly sessionID: string;
   readonly calls: readonly ClaudeToolCall[];
+  readonly cwd: string;
   readonly at: number;
 }
 
@@ -296,7 +298,7 @@ export async function setup(
     eventName: "PreToolUse" | "PostToolUse" | "PostToolUseFailure",
     sessionID: string,
     calls: readonly ClaudeToolCall[],
-    callID: string,
+    { callID, cwd }: { callID: string; cwd: string },
     extra: (call: ClaudeToolCall) => Record<string, unknown> = () => ({})
   ): Record<string, unknown>[] => {
     const current = tracked(sessionID);
@@ -304,7 +306,7 @@ export async function setup(
     return calls.map((call) =>
       withAgent(
         {
-          ...toolPayload(eventName, scope, directory, call.name, call.input, callID),
+          ...toolPayload(eventName, scope, cwd, call.name, call.input, callID),
           ...extra(call),
         },
         current.parentID === undefined ? undefined : sessionID,
@@ -366,7 +368,7 @@ export async function setup(
               permissionRequestPayload(
                 "PermissionRequest",
                 scope,
-                directory,
+                pending.cwd,
                 call.name,
                 call.input
               ),
@@ -500,12 +502,13 @@ export async function setup(
     const codexInput = codexEnabled ? codexToolInput(tool, event.input) : {};
     const toolScope = scopeFor(sessionID);
     const callID = String(event.id ?? "");
+    const cwd = toolCwd(tool, event.input, { directory, home, dialect: "v2" });
     const result = await runToolHooks(
       runtime,
       "PreToolUse",
-      toolPayloads("PreToolUse", sessionID, calls, callID),
+      toolPayloads("PreToolUse", sessionID, calls, { callID, cwd }),
       codexEnabled
-        ? toolPayload("PreToolUse", toolScope, directory, codexName, codexInput, callID)
+        ? toolPayload("PreToolUse", toolScope, cwd, codexName, codexInput, callID)
         : undefined,
       toolScope
     );
@@ -552,6 +555,7 @@ export async function setup(
         pendingPermissions.set(permissionKey(sessionID, messageID, callID), {
           sessionID,
           calls: claudeToolCalls(tool, event.input, "v2", servers, directory),
+          cwd,
           at: now,
         });
         prunePermissions(now);
@@ -592,17 +596,18 @@ export async function setup(
       : (stringField(event.error, "message") ?? "tool failed");
     const toolScope = scopeFor(sessionID);
     const callID = String(event.id ?? "");
+    const cwd = toolCwd(tool, event.input, { directory, home, dialect: "v2" });
     const result = await runToolHooks(
       runtime,
       { "claude-code": eventName, codex: "PostToolUse" },
-      toolPayloads(eventName, sessionID, calls, callID, (call) =>
+      toolPayloads(eventName, sessionID, calls, { callID, cwd }, (call) =>
         completed
           ? { tool_response: claudeToolResponse(call.name, call.input, content) }
           : { tool_response: response, error: response }
       ),
       codexEnabled
         ? {
-            ...toolPayload("PostToolUse", toolScope, directory, codexName, codexInput, callID),
+            ...toolPayload("PostToolUse", toolScope, cwd, codexName, codexInput, callID),
             tool_response: response,
           }
         : undefined,

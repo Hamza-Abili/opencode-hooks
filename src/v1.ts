@@ -26,6 +26,7 @@ import {
   codexUpdatedInput,
   opencodeToolInput,
   renderToolOutput,
+  toolCwd,
 } from "./tools.ts";
 import type { AdapterEnvironment, Host, RunScope } from "./types.ts";
 import { redact } from "./util.ts";
@@ -166,7 +167,7 @@ export async function server(
     eventName: "PreToolUse" | "PostToolUse",
     sessionID: string,
     calls: readonly ClaudeToolCall[],
-    callID: string,
+    { callID, cwd }: { callID: string; cwd: string },
     extra: (call: ClaudeToolCall) => Record<string, unknown> = () => ({})
   ): Record<string, unknown>[] => {
     const current = tracked(sessionID);
@@ -174,7 +175,7 @@ export async function server(
     return calls.map((call) =>
       withAgent(
         {
-          ...toolPayload(eventName, scope, directory, call.name, call.input, callID),
+          ...toolPayload(eventName, scope, cwd, call.name, call.input, callID),
           ...extra(call),
         },
         current.parentID === undefined ? undefined : sessionID,
@@ -245,12 +246,13 @@ export async function server(
       const codexName = codexEnabled ? codexToolName(event.tool) : "";
       const codexInput = codexEnabled ? codexToolInput(event.tool, output.args, "v1") : {};
       const toolScope = scopeFor(event.sessionID);
+      const cwd = toolCwd(event.tool, output.args, { directory, home, dialect: "v1" });
       const result = await runToolHooks(
         runtime,
         "PreToolUse",
-        toolPayloads("PreToolUse", event.sessionID, calls, event.callID),
+        toolPayloads("PreToolUse", event.sessionID, calls, { callID: event.callID, cwd }),
         codexEnabled
-          ? toolPayload("PreToolUse", toolScope, directory, codexName, codexInput, event.callID)
+          ? toolPayload("PreToolUse", toolScope, cwd, codexName, codexInput, event.callID)
           : undefined,
         toolScope
       );
@@ -297,22 +299,22 @@ export async function server(
       const codexName = codexEnabled ? codexToolName(event.tool) : "";
       const codexInput = codexEnabled ? codexToolInput(event.tool, event.args, "v1") : {};
       const toolScope = scopeFor(event.sessionID);
+      const cwd = toolCwd(event.tool, event.args, { directory, home, dialect: "v1" });
       const result = await runToolHooks(
         runtime,
         "PostToolUse",
-        toolPayloads("PostToolUse", event.sessionID, calls, event.callID, (call) => ({
-          tool_response: claudeToolResponse(call.name, call.input, output.output),
-        })),
+        toolPayloads(
+          "PostToolUse",
+          event.sessionID,
+          calls,
+          { callID: event.callID, cwd },
+          (call) => ({
+            tool_response: claudeToolResponse(call.name, call.input, output.output),
+          })
+        ),
         codexEnabled
           ? {
-              ...toolPayload(
-                "PostToolUse",
-                toolScope,
-                directory,
-                codexName,
-                codexInput,
-                event.callID
-              ),
+              ...toolPayload("PostToolUse", toolScope, cwd, codexName, codexInput, event.callID),
               tool_response: output.output,
             }
           : undefined,

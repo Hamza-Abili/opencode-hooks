@@ -1,4 +1,5 @@
 import { isAbsolute, resolve } from "node:path";
+import { expandPath } from "./options.ts";
 
 const DIRECT: Readonly<Record<string, string>> = {
   shell: "Bash",
@@ -22,6 +23,28 @@ const DIRECT: Readonly<Record<string, string>> = {
 };
 
 export type Dialect = "v1" | "v2";
+
+/** OpenCode 2's `machine:/path`, a folder on another computer. */
+const MACHINE_PATH = /^[A-Za-z][\w.-]+:(\/(?!\/)|~)/;
+
+/**
+ * The folder a tool call runs in, which hooks receive as `cwd`. A shell call may
+ * name its own `workdir`. OpenCode starts a relative one from the project folder,
+ * and only OpenCode 2 expands `~`. For a folder on another computer, hooks keep
+ * the project folder, as Codex does for a remote command.
+ */
+export function toolCwd(
+  opencodeTool: string,
+  input: unknown,
+  project: { readonly directory: string; readonly home: string; readonly dialect: Dialect }
+): string {
+  const { workdir } = object(input);
+  if (opencodeTool !== "shell" && opencodeTool !== "bash") return project.directory;
+  if (typeof workdir !== "string") return project.directory;
+  if (project.dialect === "v1") return resolve(project.directory, workdir);
+  if (MACHINE_PATH.test(workdir)) return project.directory;
+  return expandPath(workdir, project.directory, project.home);
+}
 
 export interface PatchFile {
   readonly kind: "add" | "update" | "delete";
