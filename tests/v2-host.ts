@@ -18,7 +18,11 @@ interface Fake {
   disposed: number;
 }
 
-function fakeContext(events: Array<{ type: string; data: Record<string, unknown> }> = []): Fake {
+type HostEvent = { type: string; data: Record<string, unknown> };
+/** A list, or a stream that a test feeds while the plugin runs. */
+type HostEvents = Iterable<HostEvent> | AsyncIterable<HostEvent>;
+
+function fakeContext(events: HostEvents = []): Fake {
   const hooks = new Map<string, Callback>();
   const commands: Array<Record<string, unknown>> = [];
   const tools: Array<Record<string, unknown>> = [];
@@ -119,9 +123,12 @@ function fakeContext(events: Array<{ type: string; data: Record<string, unknown>
       },
     },
     event: {
-      subscribe: () =>
+      // As in OpenCode, only the event types the plugin asked for arrive.
+      subscribe: ({ types }: { types?: readonly string[] } = {}) =>
         (async function* () {
-          for (const event of events) yield event;
+          for await (const event of events) {
+            if (types === undefined || types.includes(event.type)) yield event;
+          }
         })(),
     },
   };
@@ -130,7 +137,7 @@ function fakeContext(events: Array<{ type: string; data: Record<string, unknown>
 
 export async function setupContext(
   settings: unknown,
-  events: Array<{ type: string; data: Record<string, unknown> }> = [],
+  events: HostEvents = [],
   options: Record<string, unknown> = { trust: "all" },
   codex?: unknown
 ): Promise<{ fake: Fake; directory: string; home: string; dispose: () => Promise<void> }> {

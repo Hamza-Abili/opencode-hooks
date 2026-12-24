@@ -15,6 +15,7 @@ import {
   withAgent,
 } from "./payload.ts";
 import { HookRuntime } from "./runtime.ts";
+import { SessionContext } from "./session-context.ts";
 import { discover } from "./sources.ts";
 import {
   DOCTOR_COMMAND,
@@ -83,7 +84,7 @@ interface V2Context {
     subscribe(input: {
       types?: readonly string[];
       signal?: AbortSignal;
-    }): AsyncIterable<{ type: string; data?: Json }>;
+    }): AsyncIterable<{ id?: string; type: string; data?: Json }>;
   };
 }
 
@@ -95,8 +96,15 @@ interface Tracked {
   skills: Set<string>;
   /** Text of the last Stop continuation we injected; not a user prompt. */
   synthetic?: string;
-  /** SessionStart(compact) context waiting for the next model request. */
-  compactContext?: Promise<string[]>;
+  /** SessionStart context for the system prompt. */
+  readonly context: SessionContext;
+  /** Message ID of the compaction that is running. */
+  compactionID?: string;
+}
+
+/** ID OpenCode gives the message that an event creates. */
+function eventMessageID(eventID: string | undefined): string | undefined {
+  return eventID?.replace(/^evt_/, "msg_");
 }
 
 interface PendingPermission {
@@ -254,7 +262,12 @@ export async function setup(
   const tracked = (sessionID: string): Tracked => {
     const current = sessions.get(sessionID);
     if (current !== undefined) return current;
-    const created: Tracked = { started: false, stopActive: false, skills: new Set() };
+    const created: Tracked = {
+      started: false,
+      context: new SessionContext(),
+      stopActive: false,
+      skills: new Set(),
+    };
     sessions.set(sessionID, created);
     return created;
   };
@@ -673,6 +686,18 @@ export async function setup(
   });
 
   // SessionStart context ----------------------------------------------------
+  /** Run the SessionStart hooks of a session that made a request without a prompt. */
+  const startSession = (sessionID: string) => {
+    const sessionScope = scopeFor(sessionID);
+    const startPayload = sessionStartPayload("SessionStart", sessionScope, directory, "startup");
+    return runHooks(
+      runtime,
+      "SessionStart",
+      { claude: startPayload, codex: startPayload },
+      sessionScope
+    );
+  };
+
   await register("context", async (event) => {
     const sessionID = typeof event.sessionID === "string" ? event.sessionID : "";
     if (sessionID.length === 0) return;
@@ -681,31 +706,26 @@ export async function setup(
     // never re-entered the prompt hook); a later real prompt with the same
     // text must not be mistaken for it.
     current.synthetic = undefined;
-    if (current.compactContext !== undefined) {
-      const pending = current.compactContext;
-      current.compactContext = undefined;
-      const compactContext = (await pending.catch(() => [])).join("\n\n");
-      if (compactContext.length > 0 && Array.isArray(event.system)) {
-        event.system.push({ type: "text", text: contextBlock(compactContext) });
+    const addContext = (parts: readonly string[]) => {
+      const context = parts.join("\n\n");
+      if (context.length > 0 && Array.isArray(event.system)) {
+        event.system.push({ type: "text", text: contextBlock(context) });
       }
+    };
+    const starting = current.started ? undefined : startSession(sessionID);
+    if (starting !== undefined) {
+      current.started = true;
+      // Requests can overlap, so all wait for this run.
+      current.context.startup(
+        starting.then(({ decision }) => (decision.stop ? [] : decision.additionalContext))
+      );
     }
-    if (current.started) return;
-    current.started = true;
-    const sessionScope = scopeFor(sessionID);
-    const startPayload = sessionStartPayload("SessionStart", sessionScope, directory, "startup");
-    const result = await runHooks(
-      runtime,
-      "SessionStart",
-      { claude: startPayload, codex: startPayload },
-      sessionScope
-    );
+    for (const context of await current.context.current()) addContext(context);
+    const result = await starting;
+    if (result === undefined) return;
     for (const message of result.decision.systemMessages) host.status?.(message);
     if (result.decision.stop) {
       throw new Error(result.decision.stopReason ?? result.decision.reason ?? "stopped by hook");
-    }
-    const context = result.decision.additionalContext.join("\n\n");
-    if (context.length > 0 && Array.isArray(event.system)) {
-      event.system.push({ type: "text", text: contextBlock(context) });
     }
   });
 
@@ -828,6 +848,22 @@ export async function setup(
     current.stopActive = false;
   });
 
+  /** IDs of the newest compaction and the messages after it, or undefined if unreadable. */
+  async function messageIDs(sessionID: string): Promise<ReadonlySet<string> | undefined> {
+    let cause = "no message list";
+    try {
+      const result = await ctx.session.context?.({ sessionID });
+      const messages = Array.isArray(result) ? result : object(result).data;
+      if (Array.isArray(messages)) {
+        return new Set(messages.flatMap((message) => stringField(message, "id") ?? []));
+      }
+    } catch (error) {
+      cause = error instanceof Error ? error.message : String(error);
+    }
+    host.status?.(`Undo keeps the SessionStart context, the session could not be read (${cause})`);
+    return undefined;
+  }
+
   // Async lifecycle events --------------------------------------------------
   const eventDomain = ctx.event;
   if (eventDomain !== undefined) {
@@ -837,8 +873,12 @@ export async function setup(
         types: [
           "session.created",
           "session.deleted",
+          "session.moved",
           "permission.asked",
+          "session.compaction.started",
           "session.compaction.ended",
+          "session.compaction.failed",
+          "session.revert.committed",
           "session.execution.failed",
           "session.skill.activated",
         ],
@@ -884,6 +924,15 @@ export async function setup(
           runtime.forgetSession(sessionID);
           continue;
         }
+        if (event.type === "session.moved") {
+          // A move to the folder it is already in changes nothing.
+          if (object(data.location).directory === directory) continue;
+          // The other folder has its own copy of this plugin. If the session comes
+          // back, what this copy kept can be older than the last compaction.
+          const moved = tracked(sessionID);
+          moved.context.clear();
+          continue;
+        }
         if (event.type === "permission.asked") {
           quiet(
             runtime.run(
@@ -901,6 +950,19 @@ export async function setup(
               scopeFor(sessionID)
             )
           );
+          continue;
+        }
+        if (event.type === "session.compaction.started") {
+          tracked(sessionID).compactionID =
+            stringField(data, "inputID") ?? eventMessageID(event.id);
+          continue;
+        }
+        if (event.type === "session.compaction.failed") {
+          tracked(sessionID).compactionID = undefined;
+          continue;
+        }
+        if (event.type === "session.revert.committed") {
+          tracked(sessionID).context.undone(() => messageIDs(sessionID));
           continue;
         }
         if (event.type === "session.compaction.ended") {
@@ -921,8 +983,8 @@ export async function setup(
             directory,
             "compact"
           );
-          // Claude re-injects SessionStart(compact) context after compaction;
-          // queue it for the next model request's `context` hook.
+          // Claude re-injects SessionStart(compact) context after compaction. The
+          // `context` hook adds it to every model request until the next one.
           const run = runHooks(
             runtime,
             "SessionStart",
@@ -933,7 +995,9 @@ export async function setup(
             return started.decision.additionalContext;
           });
           quiet(run);
-          tracked(sessionID).compactContext = run;
+          const session = tracked(sessionID);
+          session.context.compacted(run, session.compactionID ?? eventMessageID(event.id));
+          session.compactionID = undefined;
           continue;
         }
         if (event.type === "session.execution.failed") {

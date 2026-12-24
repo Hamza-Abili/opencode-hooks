@@ -14,6 +14,7 @@ import {
   withAgent,
 } from "./payload.ts";
 import { HookRuntime } from "./runtime.ts";
+import { SessionContext } from "./session-context.ts";
 import { loadOpenCodeSkills } from "./skills.ts";
 import { discover } from "./sources.ts";
 import {
@@ -80,8 +81,10 @@ interface Tracked {
   parentID?: string;
   started: boolean;
   skills: Set<string>;
-  /** SessionStart(compact) context waiting for the next system transform. */
-  compactContext?: string[];
+  /** SessionStart context for the system prompt. */
+  readonly context: SessionContext;
+  /** Message ID of the newest compaction summary. */
+  summaryID?: string;
 }
 
 function object(value: unknown): Json {
@@ -148,7 +151,7 @@ export async function server(
   const tracked = (sessionID: string): Tracked => {
     const current = sessions.get(sessionID);
     if (current !== undefined) return current;
-    const created: Tracked = { started: false, skills: new Set() };
+    const created: Tracked = { started: false, context: new SessionContext(), skills: new Set() };
     sessions.set(sessionID, created);
     return created;
   };
@@ -181,6 +184,18 @@ export async function server(
         current.parentID === undefined ? undefined : sessionID,
         current.agent
       )
+    );
+  };
+
+  /** Run the SessionStart hooks of a session that made a request without a prompt. */
+  const startSession = (sessionID: string) => {
+    const sessionScope = scopeFor(sessionID);
+    const startPayload = sessionStartPayload("SessionStart", sessionScope, directory, "startup");
+    return runHooks(
+      runtime,
+      "SessionStart",
+      { claude: startPayload, codex: startPayload },
+      sessionScope
     );
   };
 
@@ -350,27 +365,25 @@ export async function server(
     "experimental.chat.system.transform": async (event, output) => {
       if (typeof event.sessionID !== "string") return;
       const current = tracked(event.sessionID);
-      if (current.compactContext !== undefined) {
-        const compactContext = current.compactContext.join("\n\n");
-        current.compactContext = undefined;
-        if (compactContext.length > 0) output.system.push(contextBlock(compactContext));
+      const addContext = (parts: readonly string[]) => {
+        const context = parts.join("\n\n");
+        if (context.length > 0) output.system.push(contextBlock(context));
+      };
+      const starting = current.started ? undefined : startSession(event.sessionID);
+      if (starting !== undefined) {
+        current.started = true;
+        // Requests can overlap (a title and the first turn), so all wait for this run.
+        current.context.startup(
+          starting.then(({ decision }) => (decision.stop ? [] : decision.additionalContext))
+        );
       }
-      if (current.started) return;
-      current.started = true;
-      const sessionScope = scopeFor(event.sessionID);
-      const startPayload = sessionStartPayload("SessionStart", sessionScope, directory, "startup");
-      const result = await runHooks(
-        runtime,
-        "SessionStart",
-        { claude: startPayload, codex: startPayload },
-        sessionScope
-      );
+      for (const context of await current.context.current()) addContext(context);
+      const result = await starting;
+      if (result === undefined) return;
       for (const message of result.decision.systemMessages) host.status?.(message);
       if (result.decision.stop) {
         throw new Error(result.decision.stopReason ?? "stopped by hook");
       }
-      const context = result.decision.additionalContext.join("\n\n");
-      if (context.length > 0) output.system.push(contextBlock(context));
     },
 
     "experimental.session.compacting": async (event, output) => {
@@ -448,10 +461,22 @@ export async function server(
         runtime.forgetSession(id);
         return;
       }
+      if (event.type === "message.updated") {
+        // The summary of a compaction. `session.compacted` does not name it.
+        if (info.role === "assistant" && info.summary === true) {
+          tracked(id).summaryID = stringField(info, "id");
+        }
+        return;
+      }
+      if (event.type === "message.removed") {
+        const removed = stringField(data, "messageID");
+        if (removed !== undefined) tracked(id).context.removed(removed);
+        return;
+      }
       if (event.type === "session.compacted") {
         const compactScope = scopeFor(id);
         const compacted = compactPayload("PostCompact", compactScope, directory, "auto");
-        await runHooks(
+        const observed = runHooks(
           runtime,
           "PostCompact",
           { claude: compacted, codex: compacted },
@@ -463,17 +488,22 @@ export async function server(
           directory,
           "compact"
         );
-        const started = await runHooks(
+        // Claude re-injects this context after a compaction. The system transform
+        // adds it to every request until the next one. OpenCode does not wait for
+        // this event, so store the run now: the next request waits for it.
+        const run = runHooks(
           runtime,
           "SessionStart",
           { claude: compactStart, codex: compactStart },
           compactScope
-        );
-        for (const message of started.decision.systemMessages) host.status?.(message);
-        // Re-inject on the next system-prompt transform, as Claude does.
-        if (started.decision.additionalContext.length > 0) {
-          tracked(id).compactContext = started.decision.additionalContext;
-        }
+        ).then((started) => {
+          for (const message of started.decision.systemMessages) host.status?.(message);
+          return started.decision.additionalContext;
+        });
+        const current = tracked(id);
+        current.context.compacted(run, current.summaryID);
+        current.summaryID = undefined;
+        await Promise.all([observed, run]);
         return;
       }
       if (event.type === "session.error") {

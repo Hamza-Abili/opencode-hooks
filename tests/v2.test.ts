@@ -440,7 +440,7 @@ describe("V2 adapter", () => {
     );
   });
 
-  test("SessionStart injects system context once", async () => {
+  test("SessionStart injects one system context block into each request", async () => {
     const { fake } = await setupContext({
       hooks: {
         SessionStart: [
@@ -461,7 +461,7 @@ describe("V2 adapter", () => {
     expect(event.system).toHaveLength(1);
     const second: Record<string, unknown> = { sessionID: "root", system: [] };
     await fake.hooks.get("context")?.(second);
-    expect(second.system).toHaveLength(0);
+    expect(second.system).toEqual(event.system);
   });
 
   test("PostToolUse appends context to the tool result", async () => {
@@ -1204,7 +1204,7 @@ describe("V2 adapter audit regressions", () => {
     });
   });
 
-  test("P1-8: SessionStart(compact) context is injected into the next request", async () => {
+  test("P1-8: SessionStart(compact) context is injected into every later request", async () => {
     const { fake } = await setupContext(
       {
         hooks: {
@@ -1227,10 +1227,10 @@ describe("V2 adapter audit regressions", () => {
     const system: Array<{ text: string }> = [];
     await fake.hooks.get("context")?.({ sessionID: "root", system });
     expect(system.map((part) => part.text).join("\n")).toContain("re-read AGENTS.md");
-    // Delivered once.
+    // OpenCode builds the system prompt anew for each request.
     const again: Array<{ text: string }> = [];
     await fake.hooks.get("context")?.({ sessionID: "root", system: again });
-    expect(again.map((part) => part.text).join("\n")).not.toContain("re-read AGENTS.md");
+    expect(again).toEqual(system);
   });
 
   test("P2-4: StopFailure receives error, error_details and the aliases", async () => {
