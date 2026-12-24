@@ -453,6 +453,9 @@ not control.
   name, such as OpenCode's `automation_*` tools next to a server called
   `automation`, also gets an `mcp__` name, so a hook written for that server,
   including a `PermissionRequest` allow, applies to it too.
+- On V2, some code-mode operations (`fetch`, automation shell commands,
+  opt-in `Bun.*` and `agent()`) reach no tool hook; see
+  [SECURITY.md](SECURITY.md#known-limitations).
 - As in Claude, `file_path` is a full path for `Read`, `Edit` and `Write`, also
   when the model wrote a relative one. It is the path OpenCode uses: a relative
   one starts at the project folder, and only V2 expands `~`. A `..` is worked

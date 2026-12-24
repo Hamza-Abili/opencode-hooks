@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.8.0
+
+Security release with a contribution from @aaron13100 (#40). It changes what
+file guards see; read "Behaviour changes" before upgrading.
+
+- Claude `Read`, `Edit` and `Write` hooks get the full `file_path` OpenCode
+  uses, as Claude documents (#40). Up to 0.7.0 they got the path as the model
+  wrote it, so a guard comparing full paths (`$CLAUDE_PROJECT_DIR/.env`)
+  missed a relative path (`.env`, `src/../.env`) and the call went through. A
+  relative path starts at the project folder and `..` is worked out; V2
+  expands a leading `~` as OpenCode 2 does, V1 does not. On V2, patches with
+  `~` now name the file under home.
+- V2 `updatedInput` for `Edit`, `Read`, `Grep` and `Glob` no longer fails
+  when an optional field (such as `replace_all`, `offset`, `limit` or `path`)
+  is unset in both the hook's output and the model's call. OpenCode 2.6.7
+  refuses a call with an optional key that is present but undefined, so up to
+  0.7.0 such a rewrite failed, for example any `Edit` without `replace_all`
+  (#40).
+- SECURITY.md lists the V2 code-mode operations that reach no tool hook
+  (`fetch`, automation shell actions, and the opt-in full code mode and
+  `agent()`), and how to close them.
+
+Behaviour changes:
+
+- Guards that compare `file_path` with a relative path (`.env`) no longer
+  match and let the call through. Compare the full path, match its end
+  (`*/.env`), or use an `if` rule (`Edit(.env)`), which matches both (#40).
+- On V1, a file tool call for `~/x` means a file in a folder named `~` in the
+  project, as OpenCode 1 opens it, and no longer matches a home rule (#40).
+
 ## 0.7.0
 
 Claude and Codex fidelity release with contributions from @aaron13100 (#37,

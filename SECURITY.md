@@ -148,15 +148,46 @@ user can read.
   so. V1 hooks see OpenCode's own name (`<server>_<tool>`), so write V1 guards
   for that name. Before 0.6.0, V2 hooks also got OpenCode's own name and
   `mcp__` guards did not run there.
-- Claude `Read`, `Edit` and `Write` hooks receive the full `file_path`, so
-  write guards for full paths. Up to 0.7.0 they received the path as the model
-  wrote it, except for patches, so a guard that compares a relative path such
-  as `.env` with the whole `file_path` no longer matches. Symbolic links are
-  not resolved: a link to a protected file arrives under the link's own path.
-  The README lists the V2 cases where OpenCode opens another file than the one
-  reported. `if` path rules already matched relative paths. On V1, a file tool
-  call for `~/x` now matches as OpenCode 1 opens it, a file in a folder named
-  `~` in the project. A rule written as `~/x` still means a file under home.
+- Claude `Read`, `Edit` and `Write` hooks receive the full `file_path`
+  OpenCode uses, as Claude documents. Up to 0.7.0 they received the path as
+  the model wrote it (patches excepted): a guard comparing full paths such as
+  `$CLAUDE_PROJECT_DIR/.env` missed `.env` or `src/../.env` and let the call
+  through. A guard that compares a relative path such as `.env` with the whole
+  `file_path` no longer matches: compare the full path, match its end
+  (`*/.env`), or use an `if` rule such as `Edit(.env)`, which matches both.
+  Symbolic links are not resolved: a link to a protected file arrives under
+  the link's own path, and on V1 an absolute path with `..` after a link stays
+  as written. A guard that must hold against links should resolve `file_path`
+  with `realpath`, not lexically. The README lists the V2 cases where OpenCode
+  opens another file than the one reported. On V1, a file tool call for `~/x`
+  matches as OpenCode 1 opens it, a file in a folder named `~` in the project;
+  a rule written as `~/x` still means a file under home. The `path` of `Grep`
+  and `Glob` stays as written, and Codex hooks still get the path as the model
+  wrote it.
+- On V2, code mode (`execute`) runs every `tools.*` call through the tool
+  hooks under the tool's own name, and so does a top-level call to a tool
+  that OpenCode offers only in code mode. Some code-mode operations are not
+  tools and reach no tool hook: `fetch` from a script, also in an
+  automation's code action (OpenCode's `webfetch` permission rules still
+  apply); an automation's shell command, which OpenCode checks against the
+  shell rules when `automation_create` or `automation_update` sets it, not on
+  each run; and, when enabled, full code mode's
+  `Bun.file`/`Bun.write`/`Bun.Glob` and code-mode `agent()` (the child
+  session's own tool calls are hooked). So `Bash`, `WebFetch`, `Read`,
+  `Write`, `Edit`, `Glob` and `Agent` guards do not cover these paths.
+  Denying the `execute` permission turns code mode off and closes all of them
+  except automation shell commands: OpenCode then offers `automation_create`
+  and its other code-mode tools directly. Close those with
+  `"automations": false`, or with a `PreToolUse` hook on
+  `automation_create|automation_update`, which sees the command in
+  `tool_input.action.command`. A `PreToolUse` hook on `execute` gets the
+  script in `tool_input.code` and can deny it, but it never sees an
+  automation's runs, and reading a script is not a reliable filter.
+  `full_codemode` and `codemode_agents` are off by default in release
+  builds. A project's own OpenCode config ranks above yours and can turn
+  them, automations or `execute` back on;
+  `OPENCODE_FLAGS=-full_codemode,-codemode_agents` and managed settings take
+  precedence over it.
 - Claude `Setup` is not emitted. Claude `PermissionRequest` runs only on actual
   OpenCode asks on V2, omits `permission_suggestions`, skips prompt handlers
   (trace only), and ignores `updatedInput`/`updatedPermissions` with a status

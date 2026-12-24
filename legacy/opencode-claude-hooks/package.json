@@ -1,6 +1,6 @@
 {
   "name": "@hamzaabili/opencode-claude-hooks",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Compatibility shim for @hamzaabili/opencode-hooks. Install the new package for Claude Code + Codex hook support.",
   "type": "module",
   "license": "MIT",
@@ -31,7 +31,7 @@
     "README.md"
   ],
   "dependencies": {
-    "@hamzaabili/opencode-hooks": "0.7.0"
+    "@hamzaabili/opencode-hooks": "0.8.0"
   },
   "engines": {
     "bun": ">=1.1.0",
