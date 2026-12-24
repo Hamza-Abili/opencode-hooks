@@ -209,9 +209,13 @@ function mcpToolName(opencodeTool: string, servers: readonly string[]): string {
   return opencodeTool;
 }
 
-/** An OpenCode built-in whose Claude and Codex names never depend on the MCP servers. */
-export function isBuiltinTool(opencodeTool: string): boolean {
-  return Object.hasOwn(DIRECT, opencodeTool);
+/**
+ * A built-in whose Claude and Codex names never depend on the MCP servers.
+ * A name without `_` or `.` can never take a server prefix; V1's
+ * `apply_patch` could, as the `patch` tool of a server called `apply`.
+ */
+export function hasFixedHookName(opencodeTool: string): boolean {
+  return Object.hasOwn(DIRECT, opencodeTool) && !/[._]/.test(opencodeTool);
 }
 
 export function claudeToolName(opencodeTool: string, mcpServers: readonly string[] = []): string {

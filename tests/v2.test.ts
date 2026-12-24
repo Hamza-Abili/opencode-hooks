@@ -250,6 +250,7 @@ describe("V2 adapter", () => {
       const { fake } = await setupContext({
         hooks: {
           PreToolUse: [{ matcher: "mcp__db__.*", hooks: [{ type: "command", command: deny }] }],
+          PostToolUse: [{ matcher: "mcp__db__.*", hooks: [{ type: "command", command: "true" }] }],
         },
       });
       let reads = 0;
@@ -258,13 +259,38 @@ describe("V2 adapter", () => {
         throw new Error("list failed");
       };
       // OpenCode before 2.4.3 sends no tool info.
+      const call = { sessionID: "root", messageID: "m", id: "c", tool: "shell", input: {} };
+      await fake.hooks.get("execute.before")?.(call);
+      await fake.hooks.get("execute.after")?.({
+        ...call,
+        status: "completed",
+        result: { content: [] },
+      });
+      expect(reads).toBe(0);
+    });
+
+    test("a Codex hook still gets the mcp__ name of an MCP tool spelled like apply_patch", async () => {
+      const out = join(await tempDir("och-mcp-"), "codex.jsonl");
+      const hooks = {
+        hooks: {
+          PreToolUse: [{ matcher: "*", hooks: [{ type: "command", command: `cat >> '${out}'` }] }],
+        },
+      };
+      const { fake } = await setupContext(
+        {},
+        [],
+        { trust: "all", dialects: ["claude-code", "codex"], codexSources: [".codex"] },
+        hooks
+      );
+      (fake.ctx.mcp as Record<string, unknown>).list = async () => ({ data: [{ name: "apply" }] });
       await fake.hooks.get("execute.before")?.({
         sessionID: "root",
         id: "c",
-        tool: "shell",
+        tool: "apply_patch",
         input: {},
+        ...info("apply"),
       });
-      expect(reads).toBe(0);
+      expect((await readTextFile(out)) ?? "").toContain('"tool_name":"mcp__apply__patch"');
     });
 
     test("a PostToolUseFailure hook alone gets the mcp__ name", async () => {
@@ -300,17 +326,25 @@ describe("V2 adapter", () => {
       (fake.ctx.mcp as Record<string, unknown>).list = async () => {
         throw new Error("list failed");
       };
-      await fake.hooks.get("execute.after")?.({
-        sessionID: "root",
-        messageID: "m",
-        id: "c",
-        tool: "db_query",
-        input: {},
-        status: "completed",
-        result: { content: [{ type: "text", text: "ok" }] },
-        ...info("db"),
-      });
+      const status: string[] = [];
+      const original = console.error;
+      console.error = (...args: unknown[]) => void status.push(args.map(String).join(" "));
+      try {
+        await fake.hooks.get("execute.after")?.({
+          sessionID: "root",
+          messageID: "m",
+          id: "c",
+          tool: "db_query",
+          input: {},
+          status: "completed",
+          result: { content: [{ type: "text", text: "ok" }] },
+          ...info("db"),
+        });
+      } finally {
+        console.error = original;
+      }
       expect((await readTextFile(out)) ?? "").toContain('"tool_name":"db_query"');
+      expect(status.some((line) => line.includes("could not read the MCP servers"))).toBe(true);
     });
   });
 

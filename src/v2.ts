@@ -31,7 +31,7 @@ import {
   codexToolInput,
   codexToolName,
   codexUpdatedInput,
-  isBuiltinTool,
+  hasFixedHookName,
   opencodeToolInput,
   renderToolOutput,
   toolResponsePreview,
@@ -485,10 +485,10 @@ export async function setup(
       const skillID = stringField(event.input, "name") ?? stringField(event.input, "id");
       if (skillID !== undefined) current.skills.add(skillID);
     }
-    // Only a hook can act on the name, and a built-in's name never depends on the
+    // Only a hook can act on the name, and a fixed hook name never depends on the
     // servers, so neither case reads a list that could fail the call.
     const servers =
-      !isBuiltinTool(tool) &&
+      !hasFixedHookName(tool) &&
       (runtime.hasEvent("PreToolUse") ||
         runtime.hasEvent("PreToolUse", "codex") ||
         runtime.hasEvent("PermissionRequest"))
@@ -571,7 +571,7 @@ export async function setup(
     // The call has already run. On V2 a rejected after hook marks it failed or fails
     // the step, so a list that cannot be read keeps OpenCode's own name instead.
     const servers =
-      !isBuiltinTool(tool) &&
+      !hasFixedHookName(tool) &&
       (runtime.hasEvent("PostToolUse") ||
         runtime.hasEvent("PostToolUseFailure") ||
         runtime.hasEvent("PostToolUse", "codex"))
