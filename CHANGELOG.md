@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.7.0
+
+Claude and Codex fidelity release with contributions from @aaron13100 (#37,
+#38). Both change what hooks see; read "Behaviour changes" before upgrading.
+
+- On V2, `PreCompact` and `PostCompact` hooks get the real `trigger` (#37):
+  `manual` for a compaction that was asked for (`/compact`, the compact API
+  or a plugin) and `auto` when OpenCode starts one itself. It used to be
+  `auto` for every compaction, so `manual` matchers never ran on V2.
+  - `PreCompact` reads the reason from the running compaction message
+    through `session.context`, only when a `PreCompact` hook exists. If the
+    session cannot be read, the hooks run as `auto` and a status line says
+    why.
+  - A summary that V2 prepares ahead runs `PreCompact` as `auto` at that
+    moment, and a `/compact` that reuses it does not run it again.
+  - `PostCompact` uses the reason OpenCode reports when the compaction ends.
+  - Codex hooks get the same `trigger`. V1 still reports `auto`.
+- On V2, Claude `PostCompact` payloads carry `compact_summary`, as Claude
+  documents; it is empty when the provider compacts natively. Codex
+  documents no such field, and V1 has no summary (#37).
+- Hooks for a shell call with its own `workdir` receive that folder as `cwd`
+  (#38), in both dialects: `PreToolUse` and `PostToolUse`, and on V2 also
+  Claude `PermissionRequest` and `PostToolUseFailure`. A relative folder
+  starts from the project folder; V2 expands a leading `~` as OpenCode 2 does,
+  V1 does not. The hook command still starts in the project folder, and
+  `CLAUDE_PROJECT_DIR` is unchanged. Not followed: OpenCode 2's experimental
+  `machines` paths, the `cd` tool, and a folder that another plugin changes
+  with `shell.create.before`.
+
+Behaviour changes:
+
+- V2 `PreCompact` and `PostCompact` hooks matched on `auto`, Claude and Codex
+  alike, no longer run for a compaction that was asked for, such as
+  `/compact`; `manual` matchers now do. A `/compact` that reuses a summary
+  prepared ahead runs no `PreCompact`, and its `PostCompact` says `manual`
+  (#37).
+- V2 Claude `PostCompact` payloads contain the compaction summary. Command,
+  HTTP and prompt hooks receive it like other conversation text; see
+  SECURITY.md (#37).
+- Hooks of a shell call with a `workdir` that read `cwd` as the project
+  folder now get the call's folder, in Claude and Codex hooks and on V2 also
+  in Claude `PermissionRequest` and `PostToolUseFailure`. Claude hooks that
+  find project files through `cwd` should use `CLAUDE_PROJECT_DIR`; Codex
+  hooks, which get no such variable, can use their working directory, which
+  is still the project folder (#38).
+
 ## 0.6.0
 
 Security and Claude-fidelity release with contributions from @aaron13100
