@@ -46,7 +46,7 @@ export function toolCwd(
   if (typeof workdir !== "string") return project.directory;
   if (project.dialect === "v1") return resolve(project.directory, workdir);
   const at = (path: string) =>
-    HOME_PATH.test(path) ? join(project.home, path.slice(1)) : resolve(project.directory, path);
+    resolve(project.directory, HOME_PATH.test(path) ? join(project.home, path.slice(1)) : path);
   const [prefix = "", machine] = MACHINE_PATH.exec(workdir) ?? [];
   // OpenCode reads a machine path only with its experimental `machines` flag on,
   // which a plugin cannot see. With it off, a folder of that name is where it runs.

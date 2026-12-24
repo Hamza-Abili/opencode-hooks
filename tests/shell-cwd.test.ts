@@ -131,6 +131,12 @@ const CASES: Array<{ name: string; workdir: unknown; folder: Folder; onV1?: Fold
     onV1: inside("~/work"),
   },
   {
+    name: "a folder under home with a trailing slash",
+    workdir: "~/work/",
+    folder: ({ home }) => join(home, "work"),
+    onV1: inside("~/work"),
+  },
+  {
     name: "a folder under home with a doubled slash",
     workdir: "~//work",
     folder: ({ home }) => join(home, "work"),
@@ -216,6 +222,7 @@ describe("a shell call's own workdir", () => {
   test("hooks still start in the project folder", async () => {
     const { directory, seen, dispose } = await v2({ command: "ls", workdir: "sub" });
     const root = await realpath(directory);
+    expect(seen).toHaveLength(Object.values(V2_EVENTS).flat().length);
     expect(seen.map((line) => line.ran)).toEqual(seen.map(() => root));
     const claude = seen.filter((line) => line.dialect === "claude");
     expect(claude.map((line) => line.project)).toEqual(claude.map(() => directory));
