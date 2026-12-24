@@ -36,7 +36,8 @@ committed to a repository you do not control.
   trusted repositories only.
 
 A fingerprint covers the source path, event, matcher, command, arguments,
-shell, URL, headers, prompt, model, `if` rule, `onFailure` and `async`.
+shell, URL, headers, prompt, model, `if` rule, `onFailure` and whether the hook
+runs in the background (`async` or `asyncRewake`).
 Editing any of them changes the fingerprint and requires a new approval.
 The fingerprint hashes the command **text**, not the files it executes: a
 hook that runs `${CLAUDE_PROJECT_DIR}/.claude/hooks/check.sh` keeps its
@@ -101,7 +102,8 @@ user can read.
   allows.
 - A hook that fails is non-blocking unless `onFailure: "block"` is set. A
   blocking policy applies to any command exit other than 0 or 2, even when the
-  hook printed JSON. On `PermissionRequest`, exit code 2 is a failure and not a
+  hook printed JSON, but not to Claude `async` or `asyncRewake` hooks, which
+  cannot block. On `PermissionRequest`, exit code 2 is a failure and not a
   decision; `onFailure: "block"` denies the request.
 - `PermissionRequest` hooks run only when OpenCode actually asks for permission.
   A hook decision can allow or deny that ask, but never overrides an existing

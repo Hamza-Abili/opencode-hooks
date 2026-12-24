@@ -100,6 +100,11 @@ export interface CommandHook {
   readonly if?: string;
 }
 
+/** `asyncRewake` implies `async`: neither can hold up or block the event. */
+export function runsInBackground(hook: CommandHook): boolean {
+  return hook.async === true || hook.asyncRewake === true;
+}
+
 export interface HttpHook {
   readonly type: "http";
   readonly url: string;

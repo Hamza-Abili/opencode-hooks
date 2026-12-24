@@ -28,7 +28,7 @@ import type {
   RunResult,
   RunScope,
 } from "./types.ts";
-import { emptyDecision } from "./types.ts";
+import { emptyDecision, runsInBackground } from "./types.ts";
 import { firstLine, redact } from "./util.ts";
 import { VERSION } from "./version.ts";
 
@@ -181,6 +181,8 @@ export class HookRuntime {
   private readonly trust: TrustManager;
   private readonly dialects: Set<DialectID>;
   private readonly once = new Set<string>();
+  /** Background `once` hooks that have started but not finished. */
+  private readonly onceRunning = new Set<string>();
   private readonly stops = new Map<string, number>();
   private readonly turnStops = new Map<string, number>();
   private readonly lifetime = new AbortController();
@@ -237,7 +239,9 @@ export class HookRuntime {
     this.stops.delete(sessionID);
     this.turnStops.delete(sessionID);
     const prefix = `${sessionID}\u0000`;
-    for (const key of this.once) if (key.startsWith(prefix)) this.once.delete(key);
+    for (const keys of [this.once, this.onceRunning]) {
+      for (const key of keys) if (key.startsWith(prefix)) keys.delete(key);
+    }
   }
 
   /**
@@ -413,13 +417,14 @@ export class HookRuntime {
     // live per conversation, so the marker is scoped to the session.
     const once = handler.once === true && execution.source.scope === "skill";
     const key = `${scope.sessionID}\u0000${execution.source.id}:${hookFingerprint(execution.source, handler, event, execution.groupMatcher)}`;
+    const skippedOnce = (): HandlerResult => ({
+      ...base,
+      status: "skipped",
+      durationMs: elapsed(),
+      message: "once hook already ran",
+    });
     if (once && this.once.has(key)) {
-      return {
-        ...base,
-        status: "skipped",
-        durationMs: elapsed(),
-        message: "once hook already ran",
-      };
+      return skippedOnce();
     }
 
     const trusted = await this.trust.isTrusted(
@@ -443,8 +448,10 @@ export class HookRuntime {
     }
 
     if (handler.type === "command") {
-      if (handler.async === true) {
-        if (once) this.once.add(key);
+      if (runsInBackground(handler)) {
+        // Checked again here, with no await before the start: parallel calls all pass the first check.
+        if (once && (this.once.has(key) || this.onceRunning.has(key))) return skippedOnce();
+        if (once) this.onceRunning.add(key);
         void runCommand(
           {
             handler,
@@ -459,13 +466,22 @@ export class HookRuntime {
           event
         )
           .then((result) => {
-            if (result.exitCode !== 0 || result.timedOut) {
+            // A session forgotten meanwhile has no running mark left and gets no new one.
+            const succeeded = result.exitCode === 0 && !result.timedOut;
+            if (succeeded && this.onceRunning.has(key)) this.once.add(key);
+            if (handler.asyncRewake === true && result.exitCode === 2 && !result.timedOut) {
+              // Claude would wake the model with the hook's output. Raw output is never logged.
+              this.input.host.status?.(
+                `asyncRewake hook ${execution.source.label} finished with exit=2, but it cannot wake the model`
+              );
+            } else if (result.exitCode !== 0 || result.timedOut) {
               this.input.host.status?.(
                 `async hook ${execution.source.label} failed (exit=${result.exitCode}, timeout=${result.timedOut})`
               );
             }
           })
-          .catch(() => undefined);
+          .catch(() => undefined)
+          .finally(() => this.onceRunning.delete(key));
         return { ...base, status: "success", durationMs: elapsed(), message: "async hook started" };
       }
       const result = await runCommand(

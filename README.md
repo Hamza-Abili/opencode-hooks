@@ -289,7 +289,7 @@ by Codex itself and are reported here too. Codex has no HTTP handler.
 
 | Type | Claude | Codex | Notes |
 | --- | --- | --- | --- |
-| `command` | yes | yes | JSON on stdin, exit code 2, timeout, `statusMessage`. Claude also supports `args`, `shell`, `once`, `async`, `onFailure` and `if`. Codex `async` runs synchronously with a warning; Codex `commandWindows` is reported and ignored, so use WSL or a POSIX shell. |
+| `command` | yes | yes | JSON on stdin, exit code 2, timeout, `statusMessage`. Claude also supports `args`, `shell`, `once`, `async`, `asyncRewake` (without the wake-up), `onFailure` and `if`. Codex `async` runs synchronously with a warning; Codex `commandWindows` is reported and ignored, so use WSL or a POSIX shell. |
 | `http` | yes | no | Claude only: POST JSON, header env interpolation, host allowlist, no redirects. |
 | `prompt` | V2 only | no | Claude opt-in with `allowPromptHooks`; Codex parses but does not execute it. |
 | `mcp_tool` | no | no | Both report it as unsupported; it needs an MCP dispatcher the plugin API does not expose. |
@@ -411,8 +411,11 @@ not control.
 - When Claude and Codex hooks both rewrite the same `PreToolUse` input, the
   last completed rewrite wins and the conflict is surfaced as a system message.
 - Prompt hooks are opt-in and use an OpenCode model, not Claude.
-- `asyncRewake` cannot wake the model; use a synchronous hook when the result
-  must affect the turn.
+- Claude `async` and `asyncRewake` command hooks run in the background and their
+  output is not used, so JSON such as `additionalContext` never reaches the
+  model.
+  `asyncRewake` cannot wake it either: exit 2 only leaves a log line. Use a
+  synchronous hook when the result must affect the turn.
 - V1 cannot continue a Stop/SubagentStop hook or prompt for trust; see the
   matrices above.
 - `if` rules: Bash rules split commands on `&&`, `||`, `;`, `|`, `&` and

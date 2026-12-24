@@ -257,6 +257,62 @@ describe("HookRuntime decisions", () => {
     expect(await readTextFile(join(directory, "once.txt"))).toBe("xxx");
   });
 
+  describe("background once hooks", () => {
+    async function start(script: string, flags: Partial<HookHandler>) {
+      const hooks = [cmd(`echo x >> once.txt; ${script}`, { once: true, ...flags })];
+      const { runtime, directory } = await setup([
+        source([{ event: "PreToolUse", group: { hooks } }], {
+          trustedByDefault: true,
+          scope: "skill",
+        }),
+      ]);
+      const call = (command = "ls") =>
+        runtime.run("PreToolUse", { tool_name: "Bash", tool_input: { command } }, scope);
+      const runs = async () =>
+        ((await readTextFile(join(directory, "once.txt"))) ?? "").split("x").length - 1;
+      const reach = async (count: number, options: { rounds: number }) => {
+        for (let i = 0; i < options.rounds && (await runs()) < count; i += 1) {
+          await call();
+          await Bun.sleep(20);
+        }
+        return await runs();
+      };
+      return { call, runs, reach, runtime };
+    }
+
+    test.each([
+      ["async", "exit 1", { async: true }],
+      ["asyncRewake", "exit 1", { asyncRewake: true }],
+      ["asyncRewake", "exit 2", { asyncRewake: true }],
+      ["asyncRewake timeout", "sleep 30", { asyncRewake: true, timeout: 1 }],
+    ] as const)("%s runs again after %s", async (_label, script, flags) => {
+      const { reach } = await start(script, flags as Partial<HookHandler>);
+      expect(await reach(2, { rounds: 200 })).toBe(2);
+    });
+
+    test("runs once after a success, and does not start twice meanwhile", async () => {
+      const { reach } = await start("sleep 0.2; exit 0", { asyncRewake: true });
+      expect(await reach(2, { rounds: 30 })).toBe(1);
+    });
+
+    test("parallel calls start it once", async () => {
+      const { call, runs } = await start("sleep 0.2; exit 1", { asyncRewake: true });
+      await Promise.all([call("one"), call("two"), call("three")]);
+      await Bun.sleep(150);
+      expect(await runs()).toBe(1);
+    });
+
+    test("a session forgotten while it runs is not marked afterwards", async () => {
+      const { call, runs, runtime } = await start("sleep 0.2; exit 0", { asyncRewake: true });
+      await call();
+      runtime.forgetSession(scope.sessionID);
+      await Bun.sleep(800);
+      await call();
+      await Bun.sleep(300);
+      expect(await runs()).toBe(2);
+    });
+  });
+
   test("once is ignored outside skill frontmatter, as in Claude", async () => {
     const directory = await tempDir("och-once-settings-");
     const runtime = new HookRuntime({
@@ -473,6 +529,88 @@ describe("HookRuntime decisions", () => {
     runtime.noteActivity("ses_1");
     const next = await runtime.run("Stop", {}, scope);
     expect(next.decision.blocked).toBe(true);
+  });
+
+  describe("background command hooks", () => {
+    async function run(script: string, flags: Record<string, unknown>) {
+      const messages: string[] = [];
+      const hooks = [cmd(script, flags as Partial<HookHandler>)];
+      const { runtime } = await setup(
+        [source([{ event: "PreToolUse", group: { hooks } }], { trustedByDefault: true })],
+        {},
+        { status: (message: string) => messages.push(message) }
+      );
+      const payload = { tool_name: "Bash", tool_input: { command: "ls" } };
+      const { decision, results } = await runtime.run("PreToolUse", payload, scope);
+      return { decision, results, messages };
+    }
+    async function settled(messages: string[]): Promise<string> {
+      for (let i = 0; i < 200 && messages.length === 0; i += 1) await Bun.sleep(20);
+      return messages.join("\n");
+    }
+
+    test.each([
+      ["async", { async: true }],
+      ["asyncRewake", { asyncRewake: true }],
+      ["async with asyncRewake", { async: true, asyncRewake: true }],
+    ] as const)("%s exit 2 does not block the call", async (_label, flags) => {
+      const { decision, results, messages } = await run("echo found >&2; exit 2", flags);
+      expect(decision.blocked).toBe(false);
+      expect(results[0]?.message).toBe("async hook started");
+      expect(await settled(messages)).toContain("exit=2");
+    });
+
+    test.each([[{ asyncRewake: true }], [{ async: true, asyncRewake: true }]] as const)(
+      "%o exit 2 says it cannot wake the model, without the output",
+      async (flags) => {
+        const { messages } = await run("echo out-text; echo err-text >&2; exit 2", flags);
+        const message = await settled(messages);
+        expect(message).toEndWith("finished with exit=2, but it cannot wake the model");
+        expect(message).not.toMatch(/out-text|err-text/);
+      }
+    );
+
+    test("other failures do not claim a wake", async () => {
+      const rewake = await run("echo err >&2; exit 1", { asyncRewake: true });
+      const plain = await run("echo err >&2; exit 2", { async: true });
+      expect(await settled(rewake.messages)).toEndWith("failed (exit=1, timeout=false)");
+      expect(await settled(plain.messages)).toEndWith("failed (exit=2, timeout=false)");
+    });
+
+    test("the call does not wait for an asyncRewake hook", async () => {
+      const directory = await tempDir("och-bg-");
+      const go = join(directory, "go");
+      // The hook can only finish after run() has returned and the test creates the file.
+      const { messages } = await run(`until [ -e '${go}' ]; do sleep 0.05; done; exit 1`, {
+        asyncRewake: true,
+        timeout: 20,
+      });
+      expect(messages).toEqual([]);
+      await Bun.write(go, "");
+      expect(await settled(messages)).toContain("exit=1,");
+    });
+
+    test("asyncRewake output on exit 0 is not used, as with async", async () => {
+      const directory = await tempDir("och-bg-");
+      const done = join(directory, "done");
+      const output = {
+        hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: "x" },
+      };
+      const command = `echo '${JSON.stringify(output)}'; touch '${done}'`;
+      expect((await run(command, {})).decision.additionalContext).toEqual(["x"]);
+      await Bun.file(done).delete();
+      const { decision, messages } = await run(command, { asyncRewake: true });
+      expect(decision.additionalContext).toEqual([]);
+      for (let i = 0; i < 200 && !(await Bun.file(done).exists()); i += 1) await Bun.sleep(20);
+      expect(await Bun.file(done).exists()).toBe(true);
+      // Leave time for the process to exit and a message to appear.
+      await Bun.sleep(200);
+      expect(messages).toEqual([]);
+    });
+
+    test("a hook without either flag still blocks", async () => {
+      expect((await run("echo no >&2; exit 2", {})).decision.blocked).toBe(true);
+    });
   });
 
   test("http hooks work end to end", async () => {
