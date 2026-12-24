@@ -1,4 +1,3 @@
-import { existsSync } from "node:fs";
 import { isAbsolute, join, resolve, sep } from "node:path";
 
 const DIRECT: Readonly<Record<string, string>> = {
@@ -27,14 +26,10 @@ export type Dialect = "v1" | "v2";
 /** A path that starts at the home folder, as OpenCode 2 reads it. */
 const HOME_PATH = sep === "\\" ? /^~(?=$|[\\/])/ : /^~(?=$|\/)/;
 
-/** OpenCode 2's `machine:/path`, where the machine `local` is this computer. */
-const MACHINE_PATH = /^([A-Za-z][\w.-]+):(?=\/(?!\/)|~|[A-Za-z]:[\\/]|\\)/;
-
 /**
  * The folder a tool call runs in, which hooks receive as `cwd`. A shell call may
  * name its own `workdir`. OpenCode starts a relative one from the project folder,
- * and only OpenCode 2 expands `~`. For a folder on another computer, hooks keep
- * the project folder, as Codex does for a remote command.
+ * and only OpenCode 2 expands `~`.
  */
 export function toolCwd(
   opencodeTool: string,
@@ -44,15 +39,8 @@ export function toolCwd(
   const { workdir } = object(input);
   if (opencodeTool !== "shell" && opencodeTool !== "bash") return project.directory;
   if (typeof workdir !== "string") return project.directory;
-  if (project.dialect === "v1") return resolve(project.directory, workdir);
-  const at = (path: string) =>
-    resolve(project.directory, HOME_PATH.test(path) ? join(project.home, path.slice(1)) : path);
-  const [prefix = "", machine] = MACHINE_PATH.exec(workdir) ?? [];
-  // OpenCode reads a machine path only with its experimental `machines` flag on,
-  // which a plugin cannot see. With it off, a folder of that name is where it runs.
-  if (machine === undefined || existsSync(at(workdir))) return at(workdir);
-  if (machine !== "local") return project.directory;
-  return at(workdir.slice(prefix.length));
+  const fromHome = project.dialect === "v2" && HOME_PATH.test(workdir);
+  return resolve(project.directory, fromHome ? join(project.home, workdir.slice(1)) : workdir);
 }
 
 export interface PatchFile {

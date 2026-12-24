@@ -1,6 +1,6 @@
 /** A shell call with its own `workdir` reaches hooks with that folder as `cwd`. */
 import { describe, expect, test } from "bun:test";
-import { mkdir, realpath, symlink } from "node:fs/promises";
+import { realpath, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import { readTextFile } from "../src/util.ts";
 import { server } from "../src/v1.ts";
@@ -51,15 +51,9 @@ const folders = (seen: readonly Seen[]) =>
   seen.map((line) => `${line.dialect} ${line.payload.hook_event_name} ${line.payload.cwd}`).sort();
 
 /** One V2 shell call through every event that names it. */
-async function v2(
-  input: Record<string, unknown>,
-  tool = "shell",
-  status = "completed",
-  folder?: string
-) {
+async function v2(input: Record<string, unknown>, tool = "shell", status = "completed") {
   const record = await recorders();
   const context = await setupContext(record.claude, [], BOTH, record.codex);
-  if (folder !== undefined) await mkdir(join(context.directory, folder), { recursive: true });
   const { fake } = context;
   const call = { sessionID: "root", messageID: "m", id: "c", tool };
   await fake.hooks.get("execute.before")?.({ ...call, input: { ...input } });
@@ -142,31 +136,19 @@ const CASES: Array<{ name: string; workdir: unknown; folder: Folder; onV1?: Fold
     folder: ({ home }) => join(home, "work"),
     onV1: inside("~//work"),
   },
+  // With OpenCode's experimental `machines` flag off, its default, a name that
+  // looks like `machine:/path` is an ordinary folder name.
+  { name: "a folder with a colon in its name", workdir: "gpu:/work", folder: inside("gpu:/work") },
   {
-    name: "a folder on another machine",
-    workdir: "gpu:/work",
-    folder: project,
-    onV1: inside("gpu:/work"),
-  },
-  {
-    name: "a Windows folder on another machine",
-    workdir: "win:C:\\work",
-    folder: project,
-    onV1: inside("win:C:\\work"),
-  },
-  {
-    name: "a folder that names this computer",
+    name: "a folder that starts with local:",
     workdir: "local:/srv/app",
-    folder: () => "/srv/app",
-    onV1: inside("local:/srv/app"),
+    folder: inside("local:/srv/app"),
   },
   {
-    name: "a folder under this computer's home",
-    workdir: "local:~/work",
-    folder: ({ home }) => join(home, "work"),
-    onV1: inside("local:~/work"),
+    name: "a name that only starts with ~",
+    workdir: "~work",
+    folder: inside("~work"),
   },
-  { name: "a one-letter prefix", workdir: "C:/work", folder: inside("C:/work") },
   { name: "an empty string", workdir: "", folder: project },
   { name: "no folder", workdir: undefined, folder: project },
   { name: "something that is not text", workdir: 7, folder: project },
@@ -200,16 +182,6 @@ describe("a shell call's own workdir", () => {
     await dispose();
   });
 
-  // OpenCode reads a machine path only with its experimental `machines` flag on.
-  // With the flag off, the command runs in the folder of that name.
-  for (const workdir of ["local:/srv/app", "gpu:/work"]) {
-    test(`an existing folder named ${workdir} is that folder`, async () => {
-      const run = await v2({ command: "ls", workdir }, "shell", "completed", workdir);
-      expect(folders(run.seen)).toEqual(expected(V2_EVENTS, join(run.directory, workdir)));
-      await run.dispose();
-    });
-  }
-
   test("a symlinked folder keeps the path the call named", async () => {
     const target = await tempDir("och-cwd-target-");
     const link = join(await tempDir("och-cwd-link-"), "link");
@@ -226,23 +198,6 @@ describe("a shell call's own workdir", () => {
     expect(seen.map((line) => line.ran)).toEqual(seen.map(() => root));
     const claude = seen.filter((line) => line.dialect === "claude");
     expect(claude.map((line) => line.project)).toEqual(claude.map(() => directory));
-    await dispose();
-  });
-
-  test("an existing folder does not change where hooks start", async () => {
-    const record = await recorders();
-    const { fake, directory, dispose } = await setupContext(record.claude);
-    await mkdir(join(directory, "sub"));
-    await fake.hooks.get("execute.before")?.({
-      sessionID: "root",
-      id: "c",
-      tool: "bash",
-      input: { command: "ls", workdir: "sub" },
-    });
-    const root = await realpath(directory);
-    expect((await record.seen()).map((line) => [line.payload.cwd, line.ran])).toEqual([
-      [join(directory, "sub"), root],
-    ]);
     await dispose();
   });
 
