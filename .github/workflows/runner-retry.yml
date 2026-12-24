@@ -1,0 +1,110 @@
+name: runner-retry
+
+# GitHub sometimes gives up on a hosted job before any runner picks it up: the
+# job ends as cancelled, with no steps and the annotation "The job was not
+# acquired by Runner of type hosted even after multiple attempts". That says
+# nothing about the commit. This workflow re-runs such jobs of CI and release
+# as github-actions[bot], so the re-runs notify nobody, and stops at the first
+# attempt that fails for any other reason. It never checks out or runs code
+# from the run it inspects; it only reads the run and asks GitHub to re-run it.
+
+on:
+  workflow_run:
+    workflows: [CI, release]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  retry:
+    # The job follows the re-runs it starts, so their completions, which
+    # github-actions[bot] triggered, are skipped here.
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.triggering_actor.login != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    permissions:
+      actions: write # read the run and re-run its failed jobs
+      checks: read # read the annotations of its jobs
+    steps:
+      - name: Re-run jobs that never got a runner
+        # A failed helper would notify whoever triggered the inspected run.
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          max_attempts=5 # the first attempt and up to four re-runs
+          deadline=$(( $(date +%s) + 130 * 60 ))
+
+          # "attempt status conclusion" of the run's latest attempt.
+          state() {
+            gh api "repos/$REPO/actions/runs/$RUN_ID" \
+              --jq '"\(.run_attempt) \(.status) \(.conclusion)"'
+          }
+
+          # Succeeds when every job of attempt $1 that did not pass was
+          # cancelled before its first step, with GitHub's missing-runner note.
+          runnerless() {
+            local jobs id job_conclusion job_steps notes
+            jobs=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$1/jobs?per_page=100" \
+              --jq '.jobs[] | select(.conclusion != "success" and .conclusion != "skipped")
+                | "\(.id) \(.conclusion) \(.steps | length)"') || return 1
+            [ -n "$jobs" ] || return 1
+            while read -r id job_conclusion job_steps; do
+              [ "$job_conclusion" = cancelled ] && [ "$job_steps" = 0 ] || return 1
+              notes=$(gh api "repos/$REPO/check-runs/$id/annotations" --jq '.[].message') || return 1
+              [[ "$notes" == *"was not acquired by Runner"* ]] || return 1
+            done <<< "$jobs"
+          }
+
+          current=$(state) || current=""
+          read -r attempt status conclusion <<< "$current"
+          while true; do
+            if [ "$status" != completed ] || [ "$conclusion" != failure ]; then
+              echo "Run $RUN_ID attempt ${attempt:-?} is ${status:-unknown}/${conclusion:-unknown}: nothing to re-run."
+              exit 0
+            fi
+            if ! runnerless "$attempt"; then
+              echo "Attempt $attempt failed for another reason: not re-run."
+              exit 0
+            fi
+            if [ "$attempt" -ge "$max_attempts" ]; then
+              echo "::warning::Run $RUN_ID got no runner in $attempt attempts; not re-run again."
+              exit 0
+            fi
+            sleep $(( 60 * attempt )) # 1, 2, 3 and 4 minutes
+            if ! current=$(state); then
+              echo "::warning::Could not read run $RUN_ID before re-running it: not re-run."
+              exit 0
+            fi
+            if [ "$current" != "$attempt completed failure" ]; then
+              echo "Run $RUN_ID changed meanwhile: left to whoever re-ran it."
+              exit 0
+            fi
+            if ! gh api -X POST "repos/$REPO/actions/runs/$RUN_ID/rerun-failed-jobs" > /dev/null; then
+              echo "::warning::GitHub did not accept a re-run of run $RUN_ID."
+              exit 0
+            fi
+            echo "Attempt $attempt never got a runner: re-ran its failed jobs."
+            next=$(( attempt + 1 ))
+            # Follow the new attempt. Right after the request the API can
+            # still report the old one, so only a later attempt means that
+            # someone else re-ran the run.
+            while true; do
+              if [ "$(date +%s)" -ge "$deadline" ]; then
+                echo "::warning::Stopped following run $RUN_ID at the time limit."
+                exit 0
+              fi
+              sleep 30
+              current=$(state) || continue
+              read -r attempt status conclusion <<< "$current"
+              if [ "$attempt" -gt "$next" ]; then
+                echo "Run $RUN_ID moved to attempt $attempt: left to whoever re-ran it."
+                exit 0
+              fi
+              [ "$attempt" = "$next" ] && [ "$status" = completed ] && break
+            done
+          done
