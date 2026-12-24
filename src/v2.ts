@@ -698,11 +698,36 @@ export async function setup(
   });
 
   // PreCompact --------------------------------------------------------------
+  /**
+   * The `compaction` hook carries no reason, so read it from the running
+   * compaction message. A summary prepared ahead has no message of its own.
+   */
+  async function compactTrigger(sessionID: string): Promise<"manual" | "auto"> {
+    // Reading the session costs a host call, so do it only when a hook will run.
+    if (!runtime.hasEvent("PreCompact") && !runtime.hasEvent("PreCompact", "codex")) return "auto";
+    let cause = "no message list";
+    try {
+      const result = await ctx.session.context?.({ sessionID });
+      const messages = Array.isArray(result) ? result : object(result).data;
+      if (Array.isArray(messages)) {
+        const running = messages
+          .map(object)
+          .findLast((message) => message.type === "compaction" && message.status === "running");
+        return running?.reason === "manual" ? "manual" : "auto";
+      }
+    } catch (error) {
+      cause = error instanceof Error ? error.message : String(error);
+    }
+    host.status?.(`PreCompact reports "auto", the session could not be read (${cause})`);
+    return "auto";
+  }
+
   await register("compaction", async (event) => {
     const sessionID = typeof event.sessionID === "string" ? event.sessionID : "";
     if (sessionID.length === 0) return;
+    const trigger = await compactTrigger(sessionID);
     const compactScope = scopeFor(sessionID);
-    const compactBody = compactPayload("PreCompact", compactScope, directory, "auto");
+    const compactBody = compactPayload("PreCompact", compactScope, directory, trigger);
     const result = await runHooks(
       runtime,
       "PreCompact",
@@ -868,9 +893,15 @@ export async function setup(
         }
         if (event.type === "session.compaction.ended") {
           const compactScope = scopeFor(sessionID);
-          const compacted = compactPayload("PostCompact", compactScope, directory, "auto");
+          const trigger = data.reason === "manual" ? "manual" : "auto";
+          const compacted = compactPayload("PostCompact", compactScope, directory, trigger);
+          // Claude documents `compact_summary`; Codex has no such field.
+          const summarized = {
+            ...compacted,
+            compact_summary: stringField(data, "text") ?? "",
+          };
           quiet(
-            runHooks(runtime, "PostCompact", { claude: compacted, codex: compacted }, compactScope)
+            runHooks(runtime, "PostCompact", { claude: summarized, codex: compacted }, compactScope)
           );
           const compactStart = sessionStartPayload(
             "SessionStart",

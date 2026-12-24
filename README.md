@@ -250,8 +250,8 @@ Codex matches plain tool names and `|`-separated names exactly. Other patterns u
 | `Stop` | yes | partial | V2 continues with a synthetic message; V1 only observes. `onFailure` has no effect here, as in Claude. Continuations are capped at `maxStopContinuations` in a row (reset by tool calls) and at 25 per user turn. |
 | `SubagentStart` | yes | partial | V1 reports the child session; agent type may be `general`. |
 | `SubagentStop` | yes | partial | V1 maps a child idle via `session.created`/`parentID`; it can observe but not continue. |
-| `PreCompact` | yes | yes | Hook instructions are added to the compaction prompt; blocking is not honoured. |
-| `PostCompact` | yes | yes | Observational. |
+| `PreCompact` | yes | yes | Hook instructions are added to the compaction prompt; blocking is not honoured. On V2 `trigger` is `manual` for a compaction that was asked for (`/compact`, a compact API call, or a plugin, as the `/goal` reviewer does when its own request is too large) and `auto` when OpenCode starts one itself. A summary that V2 prepares ahead runs these hooks as `auto` at that moment, and a `/compact` that reuses it does not run them again. A summary still being prepared as a new `/compact` arrives can be reported as `manual`. V1 always reports `auto`. |
+| `PostCompact` | yes | yes | Observational. On V2 `trigger` is OpenCode's own reason and `compact_summary` holds the summary, which is empty when the provider compacts natively. V1 reports `auto` and no summary. |
 | `SessionEnd` | yes | yes | Fired on session deletion, not on process exit. |
 | `Notification` | yes | partial | Permission requests; V1 shape is limited. |
 | `StopFailure` | yes | yes | Observational. Receives Claude's `error` (also the matcher value), `error_details` and `last_assistant_message` (the error text); the older `error_type`/`error_message` fields stay as aliases. |
@@ -276,8 +276,8 @@ doctor lists them explicitly; they are never silently dropped.
 | `Stop` | yes | partial | V2 continues with a synthetic message; V1 only observes. |
 | `SubagentStart` | partial | partial | Child-session mapping is best-effort; V2 does not inject the hook's `additionalContext`. |
 | `SubagentStop` | yes | partial | V1 observes; V2 can continue. |
-| `PreCompact` | yes | yes | Context is added to the compaction prompt; cancellation is not wired. |
-| `PostCompact` | yes | yes | Observational. |
+| `PreCompact` | yes | yes | Context is added to the compaction prompt; cancellation is not wired. `trigger` is set as for Claude. |
+| `PostCompact` | yes | yes | Observational. `trigger` is set as for Claude. |
 | `SessionEnd` | yes | yes | Fired on session deletion; Codex's 1s/3s timeout clamp is applied. |
 
 Codex events recognised but **not** executed: `PermissionRequest`,
