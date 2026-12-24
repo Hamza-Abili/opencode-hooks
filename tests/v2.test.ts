@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { readTextFile } from "../src/util.ts";
+import { tempDir } from "./helpers.ts";
 import { setupContext } from "./v2-host.ts";
 
 const deny = 'printf \'%s\' \'{"permissionDecision":"deny","permissionDecisionReason":"no"}\'';
@@ -22,6 +23,295 @@ describe("V2 adapter", () => {
         input: { command: "ls" },
       })
     ).rejects.toThrow("no");
+  });
+
+  describe("MCP tool names", () => {
+    const servers = ["db", "my", "my_db", "my.srv"];
+    const info = (namespace?: string) => ({ info: { options: { namespace } } });
+    const registered = [
+      { id: "db_query", name: "query", options: { namespace: "db" } },
+      { id: "my_db_query", name: "db_query", options: { namespace: "my" } },
+      { id: "my_plain", name: "my_plain" },
+      { id: "my_open", name: "open", options: { namespace: "my", permission: "browser" } },
+      { id: "my_plugin_query", name: "query", options: { namespace: "my_plugin" } },
+    ];
+    // OpenCode registers MCP servers after plugins are set up, so the list is empty until then.
+    async function hookNames(
+      event: "PreToolUse" | "PostToolUse",
+      tool: string,
+      extra: Record<string, unknown>,
+      dialect: "claude" | "codex" = "claude",
+      tools?: readonly Record<string, unknown>[]
+    ): Promise<string[]> {
+      const out = join(await tempDir("och-mcp-"), "names.jsonl");
+      const hooks = {
+        hooks: {
+          [event]: [{ matcher: "*", hooks: [{ type: "command", command: `cat >> '${out}'` }] }],
+        },
+      };
+      const { fake, dispose } = await setupContext(
+        dialect === "claude" ? hooks : {},
+        [],
+        { trust: "all", dialects: ["claude-code", "codex"], codexSources: [".codex"] },
+        dialect === "codex" ? hooks : undefined
+      );
+      (fake.ctx.mcp as Record<string, unknown>).list = async () => ({
+        data: servers.map((name) => ({ name })),
+      });
+      if (tools !== undefined) {
+        (fake.ctx.tool as Record<string, unknown>).list = async () => tools;
+      }
+      await fake.hooks.get(event === "PreToolUse" ? "execute.before" : "execute.after")?.({
+        sessionID: "root",
+        agent: "build",
+        messageID: "m",
+        id: "c",
+        tool,
+        input: {},
+        status: "completed",
+        result: { content: [{ type: "text", text: "ok" }] },
+        ...extra,
+      });
+      await dispose();
+      return [...((await readTextFile(out)) ?? "").matchAll(/"tool_name":"([^"]*)"/g)].map(
+        (m) => m[1] ?? ""
+      );
+    }
+
+    test.each([
+      ["a server registered after setup", "db_query", {}, "mcp__db__query"],
+      ["the same call with tool info", "db_query", info("db"), "mcp__db__query"],
+      ["a server name OpenCode rewrites", "my_srv_query", info("my_srv"), "mcp__my_srv__query"],
+      ["the namespace over a longer prefix", "my_db_query", info("my"), "mcp__my__db_query"],
+      ["another plugin's namespace", "db_extra_query", info("db_extra"), "db_extra_query"],
+      ["the dotted name OpenCode also accepts", "my_srv.query", {}, "mcp__my_srv__query"],
+      ["a nested namespace", "my_tabs_list", info("my.tabs"), "my_tabs_list"],
+      [
+        "a built-in tool in the server's namespace",
+        "my_open",
+        { info: { options: { namespace: "my", permission: "browser" } } },
+        "my_open",
+      ],
+      ["a plain tool that only looks like one", "db_query", info(), "db_query"],
+    ] as const)("%s", async (_label, tool, extra, expected) => {
+      expect(await hookNames("PreToolUse", tool, extra)).toEqual([expected]);
+    });
+
+    test.each([
+      ["my_db_query", "mcp__my__db_query"],
+      ["my.db_query", "mcp__my__db_query"],
+      ["my_plain", "my_plain"],
+      ["my_open", "my_open"],
+      ["my.open", "my.open"],
+      ["my_plugin.query", "my_plugin.query"],
+      // Like OpenCode's own browser.tabs.list: the namespace is `my.tabs`, not `my`.
+      ["my.tabs.list", "my.tabs.list"],
+      // The dot names the server, whatever else is registered as my_db_query.
+      ["my_db.query", "mcp__my_db__query"],
+      ["my_unlisted", "mcp__my__unlisted"],
+    ])("without tool info, the registered tool decides: %s", async (tool, expected) => {
+      expect(await hookNames("PreToolUse", tool, {}, "claude", registered)).toEqual([expected]);
+    });
+
+    test("an mcp__ matcher runs for that server only", async () => {
+      const { fake } = await setupContext({
+        hooks: {
+          PreToolUse: [{ matcher: "mcp__my__.*", hooks: [{ type: "command", command: deny }] }],
+        },
+      });
+      (fake.ctx.mcp as Record<string, unknown>).list = async () => ({
+        data: servers.map((name) => ({ name })),
+      });
+      const call = async (namespace: "my" | "my_db") =>
+        fake.hooks.get("execute.before")?.({
+          sessionID: "root",
+          id: "c",
+          tool: "my_db_query",
+          input: {},
+          ...info(namespace),
+        });
+      await expect(call("my")).rejects.toThrow("no");
+      await call("my_db");
+    });
+
+    test("a server that connects between two calls is seen", async () => {
+      const { fake } = await setupContext({
+        hooks: {
+          PreToolUse: [{ matcher: "mcp__my__.*", hooks: [{ type: "command", command: deny }] }],
+        },
+      });
+      let connected = ["db"];
+      (fake.ctx.mcp as Record<string, unknown>).list = async () => ({
+        data: connected.map((name) => ({ name })),
+      });
+      const call = async (tool: string) =>
+        fake.hooks.get("execute.before")?.({ sessionID: "root", id: "c", tool, input: {} });
+      await call("db_query");
+      connected = ["db", "my"];
+      await expect(call("my_query")).rejects.toThrow("no");
+    });
+
+    test("PermissionRequest hooks get the same name", async () => {
+      const { fake } = await setupContext({
+        hooks: {
+          PermissionRequest: [
+            {
+              matcher: "mcp__db__query",
+              hooks: [
+                {
+                  type: "command",
+                  command:
+                    'printf \'%s\' \'{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny"}}}\'',
+                },
+              ],
+            },
+          ],
+        },
+      });
+      (fake.ctx.mcp as Record<string, unknown>).list = async () => ({
+        data: servers.map((name) => ({ name })),
+      });
+      const evaluate = async (tool: string, extra: Record<string, unknown>) => {
+        const call = { sessionID: "root", messageID: "m", id: tool };
+        await fake.hooks.get("execute.before")?.({ ...call, tool, input: {}, ...extra });
+        const event: Record<string, unknown> = {
+          sessionID: "root",
+          action: tool,
+          resources: ["*"],
+          source: { type: "tool", messageID: "m", id: tool },
+          effect: "ask",
+        };
+        await fake.permissionHooks.get("evaluate")?.(event);
+        return event.effect;
+      };
+      expect(await evaluate("db_query", info("db"))).toBe("deny");
+      expect(await evaluate("my_query", info("my"))).toBe("ask");
+    });
+
+    test("PostToolUse and Codex hooks get the same name", async () => {
+      for (const dialect of ["claude", "codex"] as const) {
+        const names = await hookNames("PostToolUse", "db_query", info("db"), dialect);
+        expect(names).toEqual(["mcp__db__query"]);
+      }
+      for (const [tool, extra] of [
+        ["db_query", info("db")],
+        ["db.query", {}],
+      ] as const) {
+        expect(await hookNames("PreToolUse", tool, extra, "codex")).toEqual(["mcp__db__query"]);
+      }
+    });
+
+    test("an unreadable server list stops an MCP call but not a plain tool", async () => {
+      const { fake } = await setupContext({
+        hooks: {
+          PreToolUse: [{ matcher: "mcp__db__.*", hooks: [{ type: "command", command: deny }] }],
+        },
+      });
+      (fake.ctx.mcp as Record<string, unknown>).list = async () => {
+        throw new Error("list failed");
+      };
+      const call = async ({ tool, namespace }: { tool: string; namespace?: string }) =>
+        fake.hooks.get("execute.before")?.({
+          sessionID: "root",
+          id: "c",
+          tool,
+          input: {},
+          ...info(namespace),
+        });
+      await call({ tool: "shell" });
+      await expect(call({ tool: "db_query", namespace: "db" })).rejects.toThrow("list failed");
+    });
+
+    test("without a tool hook the server list is never read", async () => {
+      const { fake } = await setupContext({});
+      let reads = 0;
+      (fake.ctx.mcp as Record<string, unknown>).list = async () => {
+        reads++;
+        throw new Error("list failed");
+      };
+      const call = {
+        sessionID: "root",
+        messageID: "m",
+        id: "c",
+        tool: "db_query",
+        input: {},
+        ...info("db"),
+      };
+      await fake.hooks.get("execute.before")?.(call);
+      await fake.hooks.get("execute.after")?.({
+        ...call,
+        status: "completed",
+        result: { content: [] },
+      });
+      expect(reads).toBe(0);
+    });
+
+    test("a built-in tool never reads the server list, even without tool info", async () => {
+      const { fake } = await setupContext({
+        hooks: {
+          PreToolUse: [{ matcher: "mcp__db__.*", hooks: [{ type: "command", command: deny }] }],
+        },
+      });
+      let reads = 0;
+      (fake.ctx.mcp as Record<string, unknown>).list = async () => {
+        reads++;
+        throw new Error("list failed");
+      };
+      // OpenCode before 2.4.3 sends no tool info.
+      await fake.hooks.get("execute.before")?.({
+        sessionID: "root",
+        id: "c",
+        tool: "shell",
+        input: {},
+      });
+      expect(reads).toBe(0);
+    });
+
+    test("a PostToolUseFailure hook alone gets the mcp__ name", async () => {
+      const out = join(await tempDir("och-mcp-"), "failure.jsonl");
+      const { fake } = await setupContext({
+        hooks: {
+          PostToolUseFailure: [
+            { matcher: "mcp__db__.*", hooks: [{ type: "command", command: `cat >> '${out}'` }] },
+          ],
+        },
+      });
+      (fake.ctx.mcp as Record<string, unknown>).list = async () => ({ data: [{ name: "db" }] });
+      await fake.hooks.get("execute.after")?.({
+        sessionID: "root",
+        messageID: "m",
+        id: "c",
+        tool: "db_query",
+        input: {},
+        status: "error",
+        error: { message: "boom" },
+        ...info("db"),
+      });
+      expect((await readTextFile(out)) ?? "").toContain('"tool_name":"mcp__db__query"');
+    });
+
+    test("an unreadable server list after the call keeps OpenCode's name", async () => {
+      const out = join(await tempDir("och-mcp-"), "post.jsonl");
+      const { fake } = await setupContext({
+        hooks: {
+          PostToolUse: [{ matcher: "*", hooks: [{ type: "command", command: `cat >> '${out}'` }] }],
+        },
+      });
+      (fake.ctx.mcp as Record<string, unknown>).list = async () => {
+        throw new Error("list failed");
+      };
+      await fake.hooks.get("execute.after")?.({
+        sessionID: "root",
+        messageID: "m",
+        id: "c",
+        tool: "db_query",
+        input: {},
+        status: "completed",
+        result: { content: [{ type: "text", text: "ok" }] },
+        ...info("db"),
+      });
+      expect((await readTextFile(out)) ?? "").toContain('"tool_name":"db_query"');
+    });
   });
 
   test("applies updatedInput to the OpenCode tool args", async () => {

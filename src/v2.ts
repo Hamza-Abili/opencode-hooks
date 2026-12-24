@@ -31,6 +31,7 @@ import {
   codexToolInput,
   codexToolName,
   codexUpdatedInput,
+  isBuiltinTool,
   opencodeToolInput,
   renderToolOutput,
   toolResponsePreview,
@@ -71,6 +72,7 @@ interface V2Context {
   };
   readonly tool?: {
     transform(callback: (editor: { add(tool: Json): void }) => void): Promise<Disposable>;
+    list?(): Promise<readonly Json[]>;
     hook?(name: string, callback: (event: Json) => Promise<void> | void): Promise<Disposable>;
   };
   readonly command?: {
@@ -178,7 +180,6 @@ export async function setup(
   const skills = ctx.skill === undefined ? [] : skillList(await ctx.skill.list());
   debug("skills", skills.length);
   const discovery = await discover({ directory, home, options, skills, env: process.env });
-  const servers = ctx.mcp === undefined ? [] : mcpServers(await ctx.mcp.list());
 
   const generate = ctx.experimental?.generate?.text ?? ctx.generate?.text;
   const modelDefault = ctx.model;
@@ -254,6 +255,36 @@ export async function setup(
     const created: Tracked = { started: false, stopActive: false, skills: new Set() };
     sessions.set(sessionID, created);
     return created;
+  };
+
+  /**
+   * MCP servers a tool call can belong to, spelled as in OpenCode's tool names.
+   * Read per call: OpenCode's list is still empty while plugins are set up.
+   * If it cannot be read, the call fails rather than skip an `mcp__` guard.
+   */
+  const toolServers = async (event: Json): Promise<string[]> => {
+    const tool = stringField(event, "tool") ?? "";
+    // Code mode calls can come without tool info, and may spell `server_tool` as
+    // `server.tool`. Failing a lookup, the dot or else only the prefix tells the server.
+    const registered = (entry: Json): boolean =>
+      entry.id === tool || [stringField(entry.options, "namespace"), entry.name].join(".") === tool;
+    const info =
+      event.info ??
+      (await ctx.tool?.list?.())?.find(registered) ??
+      (tool.includes(".")
+        ? { options: { namespace: tool.slice(0, tool.lastIndexOf(".")) } }
+        : undefined);
+    const hasInfo = info !== undefined;
+    const toolOptions = object(info).options;
+    // OpenCode's own browser tools share the namespace of an MCP server called
+    // `browser`, but name a permission, which MCP tools never do.
+    if (stringField(toolOptions, "permission") !== undefined) return [];
+    const namespace = stringField(toolOptions, "namespace");
+    if (ctx.mcp === undefined || (hasInfo && namespace === undefined)) return [];
+    const names = mcpServers(await ctx.mcp.list()).map((name) =>
+      name.replace(/[^a-zA-Z0-9_-]/g, "_")
+    );
+    return hasInfo ? names.filter((name) => name === namespace) : names;
   };
 
   const quiet = (promise: Promise<unknown>): void => {
@@ -454,6 +485,15 @@ export async function setup(
       const skillID = stringField(event.input, "name") ?? stringField(event.input, "id");
       if (skillID !== undefined) current.skills.add(skillID);
     }
+    // Only a hook can act on the name, and a built-in's name never depends on the
+    // servers, so neither case reads a list that could fail the call.
+    const servers =
+      !isBuiltinTool(tool) &&
+      (runtime.hasEvent("PreToolUse") ||
+        runtime.hasEvent("PreToolUse", "codex") ||
+        runtime.hasEvent("PermissionRequest"))
+        ? await toolServers(event)
+        : [];
     const claudeName = claudeToolName(tool, servers);
     const calls = claudeToolCalls(tool, event.input, "v2", servers, directory);
     const codexName = codexEnabled ? codexToolName(tool, servers) : "";
@@ -528,6 +568,18 @@ export async function setup(
     }
     runtime.noteActivity(sessionID);
     const tool = typeof event.tool === "string" ? event.tool : "";
+    // The call has already run. On V2 a rejected after hook marks it failed or fails
+    // the step, so a list that cannot be read keeps OpenCode's own name instead.
+    const servers =
+      !isBuiltinTool(tool) &&
+      (runtime.hasEvent("PostToolUse") ||
+        runtime.hasEvent("PostToolUseFailure") ||
+        runtime.hasEvent("PostToolUse", "codex"))
+        ? await toolServers(event).catch(() => {
+            host.status?.(`could not read the MCP servers; ${tool} keeps its OpenCode name`);
+            return [];
+          })
+        : [];
     const claudeName = claudeToolName(tool, servers);
     const calls = claudeToolCalls(tool, event.input, "v2", servers, directory);
     const codexName = codexEnabled ? codexToolName(tool, servers) : "";

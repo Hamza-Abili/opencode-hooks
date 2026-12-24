@@ -197,14 +197,27 @@ function object(value: unknown): Record<string, unknown> {
     : {};
 }
 
+/**
+ * `server_tool`, or the `server.tool` spelling OpenCode also accepts, becomes
+ * `mcp__server__tool`. Any other tool keeps its name.
+ */
+function mcpToolName(opencodeTool: string, servers: readonly string[]): string {
+  const server = [...servers]
+    .sort((a, b) => b.length - a.length)
+    .find((entry) => [`${entry}_`, `${entry}.`].some((prefix) => opencodeTool.startsWith(prefix)));
+  if (server !== undefined) return `mcp__${server}__${opencodeTool.slice(server.length + 1)}`;
+  return opencodeTool;
+}
+
+/** An OpenCode built-in whose Claude and Codex names never depend on the MCP servers. */
+export function isBuiltinTool(opencodeTool: string): boolean {
+  return Object.hasOwn(DIRECT, opencodeTool);
+}
+
 export function claudeToolName(opencodeTool: string, mcpServers: readonly string[] = []): string {
   const direct = DIRECT[opencodeTool];
   if (direct !== undefined) return direct;
-  const server = [...mcpServers]
-    .sort((a, b) => b.length - a.length)
-    .find((entry) => opencodeTool.startsWith(`${entry}_`));
-  if (server !== undefined) return `mcp__${server}__${opencodeTool.slice(server.length + 1)}`;
-  return opencodeTool;
+  return mcpToolName(opencodeTool, mcpServers);
 }
 
 function filePath(value: Record<string, unknown>, dialect: Dialect): unknown {
@@ -357,11 +370,7 @@ const CODEX_DIRECT: Readonly<Record<string, string>> = {
 export function codexToolName(opencodeTool: string, mcpServers: readonly string[] = []): string {
   const direct = CODEX_DIRECT[opencodeTool];
   if (direct !== undefined) return direct;
-  const server = [...mcpServers]
-    .sort((a, b) => b.length - a.length)
-    .find((entry) => opencodeTool.startsWith(`${entry}_`));
-  if (server !== undefined) return `mcp__${server}__${opencodeTool.slice(server.length + 1)}`;
-  return opencodeTool;
+  return mcpToolName(opencodeTool, mcpServers);
 }
 
 export function codexMatcherAliases(toolName: string): readonly string[] {
