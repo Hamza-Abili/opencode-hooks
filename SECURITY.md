@@ -133,6 +133,18 @@ user can read.
   is honoured only until the OpenCode process exits; OpenCode asks again after
   a restart.
 - `mcp_tool` and `agent` handlers are not executed for either dialect.
+- On V2, MCP tools reach hooks as `mcp__<server>__<tool>`, matched against
+  OpenCode's MCP server list when the tool is called. A tool from OpenCode or
+  another plugin whose namespace equals a server's name gets that server's
+  `mcp__` name, so a `PermissionRequest` allow written for the server also
+  answers for it; tools that set a `permission` option keep their own names.
+  If the server list cannot be read, the call fails when a `PreToolUse` or
+  `PermissionRequest` hook exists; after the call, hooks see OpenCode's name
+  instead, so `mcp__` PostToolUse hooks, including one that redacts output
+  with `updatedMCPToolOutput`, do not run for it, and only a status line says
+  so. V1 hooks see OpenCode's own name (`<server>_<tool>`), so write V1 guards
+  for that name. Before 0.6.0, V2 hooks also got OpenCode's own name and
+  `mcp__` guards did not run there.
 - Claude `Setup` is not emitted. Claude `PermissionRequest` runs only on actual
   OpenCode asks on V2, omits `permission_suggestions`, skips prompt handlers
   (trace only), and ignores `updatedInput`/`updatedPermissions` with a status

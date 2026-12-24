@@ -1,5 +1,62 @@
 # Changelog
 
+## 0.6.0
+
+Security and Claude-fidelity release with contributions from @aaron13100
+(#35, #36). Some changes alter which hooks run and what they see; read
+"Behaviour changes" before upgrading.
+
+Security / correctness:
+
+- On V2, Claude and Codex hooks see MCP tools as `mcp__<server>__<tool>`
+  (#36). The bridge used to read the MCP server list once, while the plugin
+  was set up, and OpenCode registers its servers only after that (checked on
+  2.6.7). Hooks therefore got OpenCode's own name, such as `db_query`, and
+  `mcp__` matchers, including `PreToolUse` guards, never ran on V2.
+  - The list is now read when a hook can use the name.
+  - The tool's namespace picks the server, so `my_db_query` is told apart
+    between servers `my` and `my_db`.
+  - Calls made from code mode, and the dotted spelling `db.query`, get the
+    same name.
+  - Server names are rewritten as OpenCode does: tools of `my.server` are
+    `mcp__my_server__<tool>`.
+  - If the list cannot be read before the call and a `PreToolUse` or
+    `PermissionRequest` hook exists, the call fails instead of skipping a
+    guard. After the call, hooks see OpenCode's name and a status line says
+    so; for that call `mcp__` PostToolUse and PostToolUseFailure hooks and
+    `updatedMCPToolOutput` do not apply.
+  - Tools whose hook names cannot change, such as `shell` and `edit`, never
+    read the list.
+  - V1 still passes OpenCode's own name.
+- Claude `asyncRewake` command hooks run in the background, as Claude
+  documents (#35). A hook with only `asyncRewake: true` used to run
+  synchronously, hold up the event and block it on exit 2. As with `async`,
+  its output is not used. Exit 2 cannot wake the model; it leaves a log line
+  without the hook's output.
+- Background `once` skill hooks are removed only after a successful run, as
+  Claude documents: a run that fails, exits 2 or times out leaves the hook in
+  place (#35). They also no longer start twice in parallel.
+- The background `once` tests wait for the hook to start instead of sleeping
+  a fixed time, which fixes a flake on loaded machines.
+
+Behaviour changes:
+
+- V2 hooks written for OpenCode's own MCP names (`db_query`) must use the
+  `mcp__` name (`mcp__db__query`); `PermissionRequest` hooks see the new names
+  too (#36).
+- `updatedInput` and `updatedMCPToolOutput` now apply to MCP tools on V2,
+  because both key on the `mcp__` name (#36).
+- A V2 tool from OpenCode or another plugin whose namespace equals an MCP
+  server's name, such as OpenCode's `automation_*` tools next to a server
+  called `automation`, also gets an `mcp__` name, so hooks for that server
+  apply to it. Tools that set a `permission` option keep their own names
+  (#36).
+- `asyncRewake` hooks no longer block the event, and `onFailure` does not
+  apply to them (#35).
+- A hook with `asyncRewake` but no `async` gets a new trust fingerprint, so
+  project, local, plugin, skill and agent hooks with that flag need approval
+  again (#35).
+
 ## 0.5.0
 
 Claude and Codex fidelity release with contributions from @aaron13100 (#31,
