@@ -24,8 +24,8 @@ const DIRECT: Readonly<Record<string, string>> = {
 
 export type Dialect = "v1" | "v2";
 
-/** OpenCode 2's `machine:/path`, a folder on another computer. */
-const MACHINE_PATH = /^[A-Za-z][\w.-]+:(\/(?!\/)|~)/;
+/** OpenCode 2's `machine:/path`, where the machine `local` is this computer. */
+const MACHINE_PATH = /^([A-Za-z][\w.-]+):(?=\/(?!\/)|~|[A-Za-z]:[\\/]|\\)/;
 
 /**
  * The folder a tool call runs in, which hooks receive as `cwd`. A shell call may
@@ -42,8 +42,9 @@ export function toolCwd(
   if (opencodeTool !== "shell" && opencodeTool !== "bash") return project.directory;
   if (typeof workdir !== "string") return project.directory;
   if (project.dialect === "v1") return resolve(project.directory, workdir);
-  if (MACHINE_PATH.test(workdir)) return project.directory;
-  return expandPath(workdir, project.directory, project.home);
+  const [prefix = "", machine] = MACHINE_PATH.exec(workdir) ?? [];
+  if (machine !== undefined && machine !== "local") return project.directory;
+  return expandPath(workdir.slice(prefix.length), project.directory, project.home);
 }
 
 export interface PatchFile {
