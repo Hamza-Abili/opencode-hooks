@@ -209,6 +209,11 @@ function mcpToolName(opencodeTool: string, servers: readonly string[]): string {
   return opencodeTool;
 }
 
+/** An OpenCode built-in whose Claude and Codex names never depend on the MCP servers. */
+export function isBuiltinTool(opencodeTool: string): boolean {
+  return Object.hasOwn(DIRECT, opencodeTool);
+}
+
 export function claudeToolName(opencodeTool: string, mcpServers: readonly string[] = []): string {
   const direct = DIRECT[opencodeTool];
   if (direct !== undefined) return direct;

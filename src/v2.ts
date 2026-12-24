@@ -31,6 +31,7 @@ import {
   codexToolInput,
   codexToolName,
   codexUpdatedInput,
+  isBuiltinTool,
   opencodeToolInput,
   renderToolOutput,
   toolResponsePreview,
@@ -484,7 +485,15 @@ export async function setup(
       const skillID = stringField(event.input, "name") ?? stringField(event.input, "id");
       if (skillID !== undefined) current.skills.add(skillID);
     }
-    const servers = await toolServers(event);
+    // Only a hook can act on the name, and a built-in's name never depends on the
+    // servers, so neither case reads a list that could fail the call.
+    const servers =
+      !isBuiltinTool(tool) &&
+      (runtime.hasEvent("PreToolUse") ||
+        runtime.hasEvent("PreToolUse", "codex") ||
+        runtime.hasEvent("PermissionRequest"))
+        ? await toolServers(event)
+        : [];
     const claudeName = claudeToolName(tool, servers);
     const calls = claudeToolCalls(tool, event.input, "v2", servers, directory);
     const codexName = codexEnabled ? codexToolName(tool, servers) : "";
@@ -559,7 +568,18 @@ export async function setup(
     }
     runtime.noteActivity(sessionID);
     const tool = typeof event.tool === "string" ? event.tool : "";
-    const servers = await toolServers(event);
+    // The call has already run. On V2 a rejected after hook marks it failed or fails
+    // the step, so a list that cannot be read keeps OpenCode's own name instead.
+    const servers =
+      !isBuiltinTool(tool) &&
+      (runtime.hasEvent("PostToolUse") ||
+        runtime.hasEvent("PostToolUseFailure") ||
+        runtime.hasEvent("PostToolUse", "codex"))
+        ? await toolServers(event).catch(() => {
+            host.status?.(`could not read the MCP servers; ${tool} keeps its OpenCode name`);
+            return [];
+          })
+        : [];
     const claudeName = claudeToolName(tool, servers);
     const calls = claudeToolCalls(tool, event.input, "v2", servers, directory);
     const codexName = codexEnabled ? codexToolName(tool, servers) : "";
