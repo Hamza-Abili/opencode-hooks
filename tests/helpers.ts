@@ -12,6 +12,7 @@ import type {
   Options,
   Scope,
 } from "../src/types.ts";
+import { readTextFile } from "../src/util.ts";
 
 export async function tempDir(prefix = "och-"): Promise<string> {
   return await mkdtemp(join(tmpdir(), prefix));
@@ -78,6 +79,37 @@ export function source(
 
 export function entry(event: HookEventName, hooks: HookHandler[], matcher?: string): HookEntry {
   return { event, group: group(hooks, matcher) };
+}
+
+/** A settings `hooks` object whose command hooks append their payload to `log`. */
+export function recordingHooks(names: readonly string[], log = "log.jsonl") {
+  const command = `printf '%s\\n' "$(cat)" >> ${log}`;
+  return Object.fromEntries(
+    names.map((name) => [name, [{ hooks: [{ type: "command", command }] }]])
+  );
+}
+
+/** The JSON lines a recording hook has finished writing. */
+export async function lines(directory: string, log = "log.jsonl") {
+  const text = (await readTextFile(join(directory, log))) ?? "";
+  // A line still being written has no newline yet.
+  return text
+    .split("\n")
+    .slice(0, -1)
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+}
+
+/** What `run` printed with `console.error`, which is how V2 reports a status line. */
+export async function capturedErrors(run: () => Promise<void>): Promise<string> {
+  const original = console.error;
+  const seen: string[] = [];
+  console.error = (...args: unknown[]) => void seen.push(args.join(" "));
+  try {
+    await run();
+  } finally {
+    console.error = original;
+  }
+  return seen.join("\n");
 }
 
 export const BASE_PAYLOAD = {

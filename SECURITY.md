@@ -118,6 +118,7 @@ user can read.
   assistant reply (V2 Stop/SubagentStop), and session identifiers. They are
   sent to the hook process or HTTP endpoint, and by prompt hooks to the
   configured model, by design.
+- On V2, Claude `PostCompact` payloads also contain the compaction summary.
 - `trace` is opt-in. Trace records contain event, source, handler type, status,
   exit code, duration and a redacted one-line message. They do not contain
   payloads or full command text.
