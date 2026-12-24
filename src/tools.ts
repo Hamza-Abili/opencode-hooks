@@ -1,5 +1,5 @@
-import { isAbsolute, resolve } from "node:path";
-import { expandPath } from "./options.ts";
+import { existsSync } from "node:fs";
+import { isAbsolute, join, resolve, sep } from "node:path";
 
 const DIRECT: Readonly<Record<string, string>> = {
   shell: "Bash",
@@ -24,6 +24,9 @@ const DIRECT: Readonly<Record<string, string>> = {
 
 export type Dialect = "v1" | "v2";
 
+/** A path that starts at the home folder, as OpenCode 2 reads it. */
+const HOME_PATH = sep === "\\" ? /^~(?=$|[\\/])/ : /^~(?=$|\/)/;
+
 /** OpenCode 2's `machine:/path`, where the machine `local` is this computer. */
 const MACHINE_PATH = /^([A-Za-z][\w.-]+):(?=\/(?!\/)|~|[A-Za-z]:[\\/]|\\)/;
 
@@ -42,9 +45,14 @@ export function toolCwd(
   if (opencodeTool !== "shell" && opencodeTool !== "bash") return project.directory;
   if (typeof workdir !== "string") return project.directory;
   if (project.dialect === "v1") return resolve(project.directory, workdir);
+  const at = (path: string) =>
+    HOME_PATH.test(path) ? join(project.home, path.slice(1)) : resolve(project.directory, path);
   const [prefix = "", machine] = MACHINE_PATH.exec(workdir) ?? [];
-  if (machine !== undefined && machine !== "local") return project.directory;
-  return expandPath(workdir.slice(prefix.length), project.directory, project.home);
+  // OpenCode reads a machine path only with its experimental `machines` flag on,
+  // which a plugin cannot see. With it off, a folder of that name is where it runs.
+  if (machine === undefined || existsSync(at(workdir))) return at(workdir);
+  if (machine !== "local") return project.directory;
+  return at(workdir.slice(prefix.length));
 }
 
 export interface PatchFile {

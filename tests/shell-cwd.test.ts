@@ -51,9 +51,15 @@ const folders = (seen: readonly Seen[]) =>
   seen.map((line) => `${line.dialect} ${line.payload.hook_event_name} ${line.payload.cwd}`).sort();
 
 /** One V2 shell call through every event that names it. */
-async function v2(input: Record<string, unknown>, tool = "shell", status = "completed") {
+async function v2(
+  input: Record<string, unknown>,
+  tool = "shell",
+  status = "completed",
+  folder?: string
+) {
   const record = await recorders();
   const context = await setupContext(record.claude, [], BOTH, record.codex);
+  if (folder !== undefined) await mkdir(join(context.directory, folder), { recursive: true });
   const { fake } = context;
   const call = { sessionID: "root", messageID: "m", id: "c", tool };
   await fake.hooks.get("execute.before")?.({ ...call, input: { ...input } });
@@ -125,6 +131,12 @@ const CASES: Array<{ name: string; workdir: unknown; folder: Folder; onV1?: Fold
     onV1: inside("~/work"),
   },
   {
+    name: "a folder under home with a doubled slash",
+    workdir: "~//work",
+    folder: ({ home }) => join(home, "work"),
+    onV1: inside("~//work"),
+  },
+  {
     name: "a folder on another machine",
     workdir: "gpu:/work",
     folder: project,
@@ -174,9 +186,23 @@ describe("a shell call's own workdir", () => {
       "shell",
       "error"
     );
-    expect(folders(seen)).toContain(`claude PostToolUseFailure ${join(directory, "sub")}`);
+    const events = {
+      claude: ["PreToolUse", "PermissionRequest", "PostToolUseFailure"],
+      codex: V2_EVENTS.codex,
+    };
+    expect(folders(seen)).toEqual(expected(events, join(directory, "sub")));
     await dispose();
   });
+
+  // OpenCode reads a machine path only with its experimental `machines` flag on.
+  // With the flag off, the command runs in the folder of that name.
+  for (const workdir of ["local:/srv/app", "gpu:/work"]) {
+    test(`an existing folder named ${workdir} is that folder`, async () => {
+      const run = await v2({ command: "ls", workdir }, "shell", "completed", workdir);
+      expect(folders(run.seen)).toEqual(expected(V2_EVENTS, join(run.directory, workdir)));
+      await run.dispose();
+    });
+  }
 
   test("a symlinked folder keeps the path the call named", async () => {
     const target = await tempDir("och-cwd-target-");
