@@ -23,6 +23,8 @@ import { hookDetails, hookSummary, MAX_PROMPT_DETAIL_BYTES, TrustManager } from 
 import type { HookHandler, Host } from "../src/types.ts";
 import { entry, handler, host, options, source, tempDir } from "./helpers.ts";
 
+const PROJECT = { directory: "/p", home: "/home" };
+
 const bash = (pattern: string, command: string): boolean =>
   matchesIf(`Bash(${pattern})`, "Bash", { command });
 
@@ -181,7 +183,7 @@ describe("P1-3: patch tools reach Edit/Write matchers with their file paths", ()
       ["patch", "v2"],
       ["apply_patch", "v1"],
     ] as const) {
-      const calls = claudeToolCalls(tool, { patchText: patch }, dialect, [], "/p");
+      const calls = claudeToolCalls(tool, { patchText: patch }, dialect, [], PROJECT);
       expect(calls.map((call) => [call.name, call.input.file_path])).toEqual([
         ["Write", "/p/notes.txt"],
         ["Edit", "/p/.env"],
@@ -239,7 +241,10 @@ describe("P1-3: patch tools reach Edit/Write matchers with their file paths", ()
       options: options({}, directory),
       host: host(directory),
     });
-    const calls = claudeToolCalls("patch", { patchText: patch }, "v2", [], directory);
+    const calls = claudeToolCalls("patch", { patchText: patch }, "v2", [], {
+      directory,
+      home: "/home",
+    });
     const result = await runToolHooks(
       runtime,
       "PreToolUse",
@@ -782,7 +787,7 @@ describe("Review round 1 (BLOCK fixes)", () => {
       "  *** Add File: .env",
       "+S=1",
     ];
-    const calls = claudeToolCalls("patch", { patchText: added.join("\n") }, "v2", [], "/p");
+    const calls = claudeToolCalls("patch", { patchText: added.join("\n") }, "v2", [], PROJECT);
     expect(calls.map((call) => call.input.file_path)).toEqual(["/p/notes.txt", "/p/.env"]);
     expect(matchesIf("Edit(.env)", "Write", calls[1]?.input, { cwd: "/p" })).toBe(true);
     expect(parsePatchFiles("  *** Add File: a\n+x\n   *** Move to: b")).toEqual([
@@ -956,7 +961,7 @@ describe("Review round 3: patch bodies follow each host parser (#30)", () => {
     expect(parsePatchFiles(patch, "v1")).toEqual([
       { kind: "add", path: "notes.txt", added: ["hi", "SECRET=1"], removed: [] },
     ]);
-    const calls = claudeToolCalls("apply_patch", { patchText: patch }, "v1", [], "/p");
+    const calls = claudeToolCalls("apply_patch", { patchText: patch }, "v1", [], PROJECT);
     expect(calls).toEqual([
       { name: "Write", input: { file_path: "/p/notes.txt", content: "hi\nSECRET=1" } },
     ]);
@@ -981,7 +986,7 @@ describe("Review round 3: patch bodies follow each host parser (#30)", () => {
   test("V2 reads a move after End of File markers; V1 only right after the header", () => {
     for (const eof of ["*** End of File", "*** End of File\n*** End of File"]) {
       const patch = `*** Begin Patch\n*** Update File: a.txt\n${eof}\n*** Move to: .env\n@@\n-x\n+y\n*** End Patch`;
-      const calls = claudeToolCalls("patch", { patchText: patch }, "v2", [], "/p");
+      const calls = claudeToolCalls("patch", { patchText: patch }, "v2", [], PROJECT);
       expect(calls.map((call) => [call.name, call.input.file_path])).toEqual([
         ["Edit", "/p/a.txt"],
         ["Edit", "/p/.env"],

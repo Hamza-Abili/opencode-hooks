@@ -242,7 +242,7 @@ export async function server(
         if (skillID !== undefined) current.skills.add(skillID);
       }
       const claudeName = claudeToolName(event.tool);
-      const calls = claudeToolCalls(event.tool, output.args, "v1", [], directory);
+      const calls = claudeToolCalls(event.tool, output.args, "v1", [], { directory, home });
       const codexName = codexEnabled ? codexToolName(event.tool) : "";
       const codexInput = codexEnabled ? codexToolInput(event.tool, output.args, "v1") : {};
       const toolScope = scopeFor(event.sessionID);
@@ -275,7 +275,8 @@ export async function server(
                 claudeName,
                 result.decision.updatedInput,
                 output.args,
-                "v1"
+                "v1",
+                calls[0]?.input.file_path
               );
         if (updated !== undefined && typeof output.args === "object" && output.args !== null) {
           // V1 retains the original args object, so mutate it instead of
@@ -295,7 +296,7 @@ export async function server(
       if (typeof event.sessionID !== "string") return;
       runtime.noteActivity(event.sessionID);
       const claudeName = claudeToolName(event.tool);
-      const calls = claudeToolCalls(event.tool, event.args, "v1", [], directory);
+      const calls = claudeToolCalls(event.tool, event.args, "v1", [], { directory, home });
       const codexName = codexEnabled ? codexToolName(event.tool) : "";
       const codexInput = codexEnabled ? codexToolInput(event.tool, event.args, "v1") : {};
       const toolScope = scopeFor(event.sessionID);
