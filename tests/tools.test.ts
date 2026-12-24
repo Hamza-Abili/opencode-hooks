@@ -95,7 +95,28 @@ describe("opencodeToolInput", () => {
         { file_path: "b.ts", new_string: "y" },
         { path: "a.ts", oldString: "x" }
       )
-    ).toEqual({ path: "b.ts", oldString: "x", newString: "y", replaceAll: undefined });
+    ).toStrictEqual({ path: "b.ts", oldString: "x", newString: "y" });
+  });
+
+  test("keeps an empty text and a false", () => {
+    const updated = { new_string: "", replace_all: false };
+    const original = { path: "a.ts", oldString: "x", newString: "y", replaceAll: true };
+    expect(opencodeToolInput("edit", "Edit", updated, original)).toStrictEqual({
+      path: "a.ts",
+      oldString: "x",
+      newString: "",
+      replaceAll: false,
+    });
+  });
+
+  // OpenCode 2 refuses a call with an optional key that is present but undefined.
+  test.each([
+    ["read", { file_path: "b.ts" }, { path: "b.ts" }],
+    ["write", { file_path: "b.ts" }, { path: "b.ts" }],
+    ["grep", { pattern: "b" }, { pattern: "b" }],
+    ["glob", { pattern: "b" }, { pattern: "b" }],
+  ])("leaves out the %s fields nobody set", (tool, updated, expected) => {
+    expect(opencodeToolInput(tool, "Tool", updated, {})).toStrictEqual(expected);
   });
 
   test("passes through MCP args", () => {

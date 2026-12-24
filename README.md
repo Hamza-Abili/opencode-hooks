@@ -453,6 +453,19 @@ not control.
   name, such as OpenCode's `automation_*` tools next to a server called
   `automation`, also gets an `mcp__` name, so a hook written for that server,
   including a `PermissionRequest` allow, applies to it too.
+- As in Claude, `file_path` is a full path for `Read`, `Edit` and `Write`, also
+  when the model wrote a relative one. It is the path OpenCode uses: a relative
+  one starts at the project folder, and only V2 expands `~`. A `..` is worked
+  out, except in an absolute path on V1 where it comes after a symbolic link and
+  the result would name another file: that path stays as written. Symbolic links
+  are not resolved, and a `skill://` address in a V2 `Read` stays as it is. The
+  `path` of `Grep` and `Glob` stays as the model wrote it. Three V2 cases are
+  not followed: a workspace (sandbox) location, where `~` is still expanded with
+  this machine's home, the experimental `machines` feature, where a
+  `machine:/path` file is read as a name under the project folder and the `cd`
+  tool does not change where a relative path starts, and a `Read` that OpenCode
+  answers from a file whose name is spelled a little differently (another kind
+  of space or apostrophe, or accents stored another way).
 - Patch tools (V2 `patch`, V1 `apply_patch`) run Claude tool hooks once per
   file: `Add File` is a `Write`, `Update`/`Delete`/`Move to` are `Edit`s with
   an absolute `file_path`. A deny on any file denies the whole patch;

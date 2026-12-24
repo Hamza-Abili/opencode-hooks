@@ -497,7 +497,7 @@ export async function setup(
         ? await toolServers(event)
         : [];
     const claudeName = claudeToolName(tool, servers);
-    const calls = claudeToolCalls(tool, event.input, "v2", servers, directory);
+    const calls = claudeToolCalls(tool, event.input, "v2", servers, { directory, home });
     const codexName = codexEnabled ? codexToolName(tool, servers) : "";
     const codexInput = codexEnabled ? codexToolInput(tool, event.input) : {};
     const toolScope = scopeFor(sessionID);
@@ -538,7 +538,14 @@ export async function setup(
       const updated =
         result.decision.updatedInputDialect === "codex"
           ? codexUpdatedInput(codexName, result.decision.updatedInput, event.input)
-          : opencodeToolInput(tool, claudeName, result.decision.updatedInput, event.input);
+          : opencodeToolInput(
+              tool,
+              claudeName,
+              result.decision.updatedInput,
+              event.input,
+              "v2",
+              calls[0]?.input.file_path
+            );
       if (updated !== undefined) event.input = updated;
       else
         host.status?.(
@@ -554,7 +561,7 @@ export async function setup(
         const now = Date.now();
         pendingPermissions.set(permissionKey(sessionID, messageID, callID), {
           sessionID,
-          calls: claudeToolCalls(tool, event.input, "v2", servers, directory),
+          calls: claudeToolCalls(tool, event.input, "v2", servers, { directory, home }),
           cwd,
           at: now,
         });
@@ -585,7 +592,7 @@ export async function setup(
           })
         : [];
     const claudeName = claudeToolName(tool, servers);
-    const calls = claudeToolCalls(tool, event.input, "v2", servers, directory);
+    const calls = claudeToolCalls(tool, event.input, "v2", servers, { directory, home });
     const codexName = codexEnabled ? codexToolName(tool, servers) : "";
     const codexInput = codexEnabled ? codexToolInput(tool, event.input) : {};
     const completed = event.status === "completed";

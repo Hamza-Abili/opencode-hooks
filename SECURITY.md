@@ -148,6 +148,15 @@ user can read.
   so. V1 hooks see OpenCode's own name (`<server>_<tool>`), so write V1 guards
   for that name. Before 0.6.0, V2 hooks also got OpenCode's own name and
   `mcp__` guards did not run there.
+- Claude `Read`, `Edit` and `Write` hooks receive the full `file_path`, so
+  write guards for full paths. Up to 0.7.0 they received the path as the model
+  wrote it, except for patches, so a guard that compares a relative path such
+  as `.env` with the whole `file_path` no longer matches. Symbolic links are
+  not resolved: a link to a protected file arrives under the link's own path.
+  The README lists the V2 cases where OpenCode opens another file than the one
+  reported. `if` path rules already matched relative paths. On V1, a file tool
+  call for `~/x` now matches as OpenCode 1 opens it, a file in a folder named
+  `~` in the project. A rule written as `~/x` still means a file under home.
 - Claude `Setup` is not emitted. Claude `PermissionRequest` runs only on actual
   OpenCode asks on V2, omits `permission_suggestions`, skips prompt handlers
   (trace only), and ignores `updatedInput`/`updatedPermissions` with a status

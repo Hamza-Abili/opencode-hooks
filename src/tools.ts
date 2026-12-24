@@ -1,4 +1,5 @@
-import { isAbsolute, join, resolve, sep } from "node:path";
+import { realpathSync } from "node:fs";
+import { dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 
 const DIRECT: Readonly<Record<string, string>> = {
   shell: "Bash",
@@ -21,26 +22,75 @@ const DIRECT: Readonly<Record<string, string>> = {
   skill: "Skill",
 };
 
+/** Tools whose input names one file. */
+const FILE_TOOLS: ReadonlySet<string> = new Set(["read", "edit", "multiedit", "write"]);
+
 export type Dialect = "v1" | "v2";
 
 /** A path that starts at the home folder, as OpenCode 2 reads it. */
 const HOME_PATH = sep === "\\" ? /^~(?=$|[\\/])/ : /^~(?=$|\/)/;
 
+/** What it takes to read a path as OpenCode does. */
+export interface Project {
+  readonly directory: string;
+  readonly home: string;
+  readonly dialect: Dialect;
+}
+
+/**
+ * The full path OpenCode uses for a path in a tool call. A relative one starts at
+ * the project folder, and only OpenCode 2 expands `~`.
+ */
+function hostPath(path: string, project: Project): string {
+  const fromHome = project.dialect === "v2" && HOME_PATH.test(path);
+  return resolve(project.directory, fromHome ? join(project.home, path.slice(1)) : path);
+}
+
+/** The path with its links followed, or undefined if it cannot be looked up. */
+function linkTarget(path: string): string | undefined {
+  try {
+    return realpathSync(path);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Whether a `..` in an absolute path comes after a link and leads somewhere else than
+ * without the link. The system goes to the parent of the folder the link points to.
+ */
+function leavesThroughLink(path: string): boolean {
+  let folder = parse(path).root;
+  for (const part of path.slice(folder.length).split(sep)) {
+    const before = folder;
+    folder = join(folder, part);
+    if (part !== "..") continue;
+    const target = linkTarget(before);
+    // A folder that does not exist has no link to follow, but a later one can.
+    if (target === undefined) continue;
+    if (dirname(target) !== linkTarget(folder)) return true;
+  }
+  return false;
+}
+
+/**
+ * The full path of a read, edit or write. OpenCode 1 opens an absolute path as it is
+ * written, so it stays that way when working out a `..` would name another file.
+ */
+function openedPath(path: string, project: Project): string {
+  const asWritten = project.dialect === "v1" && isAbsolute(path) && leavesThroughLink(path);
+  return asWritten ? path : hostPath(path, project);
+}
+
 /**
  * The folder a tool call runs in, which hooks receive as `cwd`. A shell call may
- * name its own `workdir`. OpenCode starts a relative one from the project folder,
- * and only OpenCode 2 expands `~`.
+ * name its own `workdir`.
  */
-export function toolCwd(
-  opencodeTool: string,
-  input: unknown,
-  project: { readonly directory: string; readonly home: string; readonly dialect: Dialect }
-): string {
+export function toolCwd(opencodeTool: string, input: unknown, project: Project): string {
   const { workdir } = object(input);
   if (opencodeTool !== "shell" && opencodeTool !== "bash") return project.directory;
   if (typeof workdir !== "string") return project.directory;
-  const fromHome = project.dialect === "v2" && HOME_PATH.test(workdir);
-  return resolve(project.directory, fromHome ? join(project.home, workdir.slice(1)) : workdir);
+  return hostPath(workdir, project);
 }
 
 export interface PatchFile {
@@ -156,11 +206,6 @@ function patchSource(value: Record<string, unknown>): string | undefined {
   return undefined;
 }
 
-function absolute(path: string, cwd: string | undefined): string {
-  if (cwd === undefined || isAbsolute(path)) return path;
-  return resolve(cwd, path);
-}
-
 export interface ClaudeToolCall {
   readonly name: string;
   readonly input: Record<string, unknown>;
@@ -172,24 +217,43 @@ export interface ClaudeToolCall {
  * `Add File` is a `Write`, `Update`/`Delete`/`Move to` are `Edit`s. A patch
  * with no parseable file header still yields one `Edit` so `Edit` matchers
  * run (and `if` path rules fail toward running).
+ *
+ * As in Claude, `file_path` is the full path. Without a `project` it stays as
+ * the model wrote it.
  */
 export function claudeToolCalls(
   opencodeTool: string,
   input: unknown,
   dialect: Dialect = "v2",
   servers: readonly string[] = [],
-  cwd?: string
+  project?: Omit<Project, "dialect">
 ): ClaudeToolCall[] {
   const name = claudeToolName(opencodeTool, servers);
+  const full = (path: string) =>
+    project === undefined ? path : hostPath(path, { ...project, dialect });
   if (opencodeTool !== "patch" && opencodeTool !== "apply_patch") {
-    return [{ name, input: claudeToolInput(opencodeTool, input, dialect) }];
+    const translated = claudeToolInput(opencodeTool, input, dialect);
+    const path = translated.file_path;
+    if (FILE_TOOLS.has(opencodeTool) && typeof path === "string") {
+      // OpenCode 2 can also read a `skill://` address, which is not a path. One with
+      // `..` never is an address: newer versions refuse it, older ones open the file.
+      const address =
+        opencodeTool === "read" &&
+        dialect === "v2" &&
+        path.startsWith("skill://") &&
+        !path.split(/[\\/]/).includes("..");
+      if (!address && project !== undefined) {
+        translated.file_path = openedPath(path, { ...project, dialect });
+      }
+    }
+    return [{ name, input: translated }];
   }
   const text = patchSource(object(input)) ?? "";
   const files = parsePatchFiles(text, dialect);
   if (files.length === 0) return [{ name: "Edit", input: { patch_text: text } }];
   const calls: ClaudeToolCall[] = [];
   for (const file of files) {
-    const path = absolute(file.path, cwd);
+    const path = full(file.path);
     if (file.kind === "add") {
       calls.push({ name: "Write", input: { file_path: path, content: file.added.join("\n") } });
       continue;
@@ -204,7 +268,7 @@ export function claudeToolCalls(
     if (file.movePath !== undefined) {
       calls.push({
         name: "Edit",
-        input: { ...edit, file_path: absolute(file.movePath, cwd), moved_from: path },
+        input: { ...edit, file_path: full(file.movePath), moved_from: path },
       });
     }
   }
@@ -315,23 +379,32 @@ export function claudeToolInput(
   }
 }
 
+/** OpenCode 2 refuses a call with an optional key that is present but undefined. */
+function defined(input: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(input).filter(([, value]) => value !== undefined));
+}
+
 /**
  * Translate a Claude `updatedInput` back into OpenCode arguments. Unknown
  * tools are ignored rather than merged blindly: injecting a foreign key into a
- * schema-validated tool call fails the whole call.
+ * schema-validated tool call fails the whole call. `sentPath` is the `file_path`
+ * the hooks received: one that comes back unchanged keeps the call's own path.
  */
 export function opencodeToolInput(
   opencodeTool: string,
   claudeName: string,
   updated: unknown,
   original: unknown,
-  dialect: Dialect = "v2"
+  dialect: Dialect = "v2",
+  sentPath?: unknown
 ): Record<string, unknown> | undefined {
   const value = object(updated);
   if (Object.keys(value).length === 0) return undefined;
   if (claudeName.startsWith("mcp__")) return { ...object(original), ...value };
   const base = object(original);
   const pathKey = dialect === "v1" ? "filePath" : "path";
+  const ownPath = filePath(base, dialect);
+  const newPath = value.file_path === sentPath ? ownPath : (value.file_path ?? ownPath);
   switch (opencodeTool) {
     case "shell":
     case "bash": {
@@ -342,39 +415,39 @@ export function opencodeToolInput(
       return output;
     }
     case "edit":
-      return {
+      return defined({
         ...base,
-        [pathKey]: value.file_path ?? base[pathKey],
+        [pathKey]: newPath,
         oldString: value.old_string ?? base.oldString,
         newString: value.new_string ?? base.newString,
         replaceAll: value.replace_all ?? base.replaceAll,
-      };
+      });
     case "write":
-      return {
+      return defined({
         ...base,
-        [pathKey]: value.file_path ?? base[pathKey],
+        [pathKey]: newPath,
         content: value.content ?? base.content,
-      };
+      });
     case "read":
-      return {
+      return defined({
         ...base,
-        [pathKey]: value.file_path ?? base[pathKey],
+        [pathKey]: newPath,
         offset: value.offset ?? base.offset,
         limit: value.limit ?? base.limit,
-      };
+      });
     case "grep":
-      return {
+      return defined({
         ...base,
         pattern: value.pattern ?? base.pattern,
         path: value.path ?? base.path,
         include: value.glob ?? base.include,
-      };
+      });
     case "glob":
-      return {
+      return defined({
         ...base,
         pattern: value.pattern ?? base.pattern,
         path: value.path ?? base.path,
-      };
+      });
     case "webfetch":
       return { ...base, url: value.url ?? base.url };
     default:
