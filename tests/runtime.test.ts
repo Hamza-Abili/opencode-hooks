@@ -277,7 +277,12 @@ describe("HookRuntime decisions", () => {
         }
         return await runs();
       };
-      return { call, runs, reach, runtime };
+      // Waits up to 3 s, inside the 5 s test timeout, for `count` starts of the background hook.
+      const started = async (count: number) => {
+        for (let i = 0; i < 150 && (await runs()) < count; i += 1) await Bun.sleep(20);
+        return await runs();
+      };
+      return { call, runs, reach, started, runtime };
     }
 
     test.each([
@@ -291,25 +296,27 @@ describe("HookRuntime decisions", () => {
     });
 
     test("runs once after a success, and does not start twice meanwhile", async () => {
-      const { reach } = await start("sleep 0.2; exit 0", { asyncRewake: true });
-      expect(await reach(2, { rounds: 30 })).toBe(1);
+      const { reach, started } = await start("sleep 0.2; exit 0", { asyncRewake: true });
+      await reach(2, { rounds: 30 });
+      expect(await started(1)).toBe(1);
     });
 
     test("parallel calls start it once", async () => {
-      const { call, runs } = await start("sleep 0.2; exit 1", { asyncRewake: true });
+      const { call, runs, started } = await start("sleep 0.2; exit 1", { asyncRewake: true });
       await Promise.all([call("one"), call("two"), call("three")]);
+      expect(await started(1)).toBe(1);
+      // Leave time for a second start, which must not happen.
       await Bun.sleep(150);
       expect(await runs()).toBe(1);
     });
 
     test("a session forgotten while it runs is not marked afterwards", async () => {
-      const { call, runs, runtime } = await start("sleep 0.2; exit 0", { asyncRewake: true });
+      const { call, started, runtime } = await start("sleep 0.2; exit 0", { asyncRewake: true });
       await call();
       runtime.forgetSession(scope.sessionID);
       await Bun.sleep(800);
       await call();
-      await Bun.sleep(300);
-      expect(await runs()).toBe(2);
+      expect(await started(2)).toBe(2);
     });
   });
 
