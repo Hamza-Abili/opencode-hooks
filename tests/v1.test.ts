@@ -320,7 +320,7 @@ describe("V1 adapter", () => {
     expect(output.output).toContain("lint");
   });
 
-  test("injects SessionStart system context once", async () => {
+  test("injects one SessionStart context block into each system prompt", async () => {
     const { hooks } = await setup({
       hooks: {
         SessionStart: [
@@ -340,7 +340,7 @@ describe("V1 adapter", () => {
     expect(output.system).toHaveLength(1);
     const second = { system: [] as string[] };
     await hooks["experimental.chat.system.transform"]?.({ sessionID: "s" }, second);
-    expect(second.system).toHaveLength(0);
+    expect(second.system).toEqual(output.system);
   });
 
   test("Stop hooks are evaluated on session.idle", async () => {
@@ -454,7 +454,7 @@ describe("V1 adapter audit regressions", () => {
     expect(output.output).toContain("fix lint");
   });
 
-  test("P1-8: SessionStart(compact) context is re-injected on the next system transform", async () => {
+  test("P1-8: SessionStart(compact) context is re-injected on every later system transform", async () => {
     const { hooks } = await setup({
       hooks: {
         SessionStart: [
@@ -476,7 +476,7 @@ describe("V1 adapter audit regressions", () => {
     expect(output.system.join("\n")).toContain("after compact");
     const again = { system: [] as string[] };
     await hooks["experimental.chat.system.transform"]?.({ sessionID: "s" }, again);
-    expect(again.system.join("\n")).not.toContain("after compact");
+    expect(again.system).toEqual(output.system);
   });
 
   test("P2-8: dispose is exposed and aborts running hooks", async () => {
