@@ -1,5 +1,59 @@
 # Changelog
 
+## 0.9.0
+
+Contribution from @aaron13100 (#39). It changes which requests get
+`SessionStart` context and what some requests wait for; read "Behaviour
+changes" before upgrading.
+
+- `SessionStart` context is now part of the system prompt of every later
+  request of the conversation, until the next compaction, instead of only
+  one request (#39). That covers `compact`-matched hooks after a compaction
+  and `startup` context when the plugin first sees the session at a model
+  request rather than a prompt. On V2 the first request after an automatic
+  compaction in the middle of a turn also gets it: before each primary
+  request the plugin reads the session through `session.context` to find
+  the newest completed compaction, and runs its `SessionStart` hooks if
+  they have not run yet, waiting up to the hook timeout. On V1 the system
+  transform waits for a running `compact` hook, and `PostCompact` and
+  `SessionStart` start together.
+- Undoing messages back to before a compaction brings back the context
+  from before it: on V2 through the same session read, on V1 through
+  `message.removed`. The newest 32 hook runs are kept. On V2, an undo that
+  reaches a compaction older than that runs its hooks again; on V1 such a
+  compaction has no kept context.
+- A session move (`session.moved`) clears the context on V2; moving away
+  and back runs this folder's `compact` hooks for the next request if a
+  compaction happened in between. V1 does not report moves, so a V1 session
+  that moves away and back keeps the context it had in that folder while
+  the plugin stays loaded.
+- The README lists the remaining limits: context is kept in memory (lost on
+  restart, `/reload`, idle unload or a move), a fork does not inherit it,
+  V1 title and compaction-summary requests get it, and V2 title, summary,
+  `generate` requests and the `claude-agent` provider do not.
+
+Behaviour changes:
+
+- The context now counts as input tokens in every later request, not in
+  one. The text stays the same between compactions, so it should suit
+  prompt caching.
+- On V2, each primary request reads the session when a `SessionStart` hook
+  is configured. The read covers the active messages since the newest
+  completed compaction, or the whole session before the first one, so its
+  cost grows with the conversation; before, requests did not read it.
+- On V1, a request that arrives while a `compact` `SessionStart` hook is
+  still running waits for it (up to its timeout), as on V2. `PostCompact`
+  and `SessionStart` now start together on V1, so a `SessionStart` hook can
+  no longer count on `PostCompact` hooks having finished.
+- Requests that overlap at the start of a session without a prompt both
+  get the `startup` context; before, only the first did. If the hook
+  answers `continue: false`, only the first request is stopped.
+- After a reload during a compaction, a V2 request that arrives before
+  `session.compaction.ended` goes without the context; later ones have it.
+- If a turn that goes on after a restart is compacted before its first
+  request, both the `startup` and the `compact` context stay until the next
+  compaction.
+
 ## 0.8.0
 
 Security release with a contribution from @aaron13100 (#40). It changes what
