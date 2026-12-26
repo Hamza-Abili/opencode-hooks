@@ -1,7 +1,8 @@
 /** Read, edit, write and patch calls reach Claude hooks with the full path OpenCode uses. */
 import { describe, expect, test } from "bun:test";
-import { mkdir, symlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, realpath, symlink, writeFile } from "node:fs/promises";
+import { join, relative } from "node:path";
+import { claudeToolCalls } from "../src/tools.ts";
 import { readTextFile } from "../src/util.ts";
 import { server } from "../src/v1.ts";
 import { tempDir, writeJson } from "./helpers.ts";
@@ -65,20 +66,26 @@ async function v2(
   return { ...context, record, input: before.input };
 }
 
-/** One V1 call before and after it runs. `input` is what the tool then gets. */
-async function v1(tool: string, input: Input, rule?: string) {
-  const record = await recorder(rule);
-  const directory = await tempDir("och-v1-path-");
+/** One V1 call and its hook events. `input` is what the tool then gets. */
+async function v1(
+  tool: string,
+  input: Input,
+  options: { rule?: string; directory?: string; beforeOnly?: boolean } = {}
+) {
+  const record = await recorder(options.rule);
+  const directory = options.directory ?? (await tempDir("och-v1-path-"));
   const home = join(directory, "home");
   await writeJson(join(directory, ".claude", "settings.json"), record.settings);
   const hooks = await server({ directory }, { trust: "all" }, { home });
   const call = { tool, sessionID: "s", callID: "c" };
   const output = { args: { ...input } };
   await hooks["tool.execute.before"]?.(call, output);
-  await hooks["tool.execute.after"]?.(
-    { ...call, args: output.args },
-    { title: "t", output: "ok", metadata: {} }
-  );
+  if (!options.beforeOnly) {
+    await hooks["tool.execute.after"]?.(
+      { ...call, args: output.args },
+      { title: "t", output: "ok", metadata: {} }
+    );
+  }
   return { directory, home, record, input: output.args };
 }
 
@@ -132,33 +139,119 @@ describe("file_path in Claude hook payloads", () => {
     }
   }
 
-  test("V1 keeps `..` after a link when working it out would name another file", async () => {
-    const root = await tempDir("och-link-");
+  test("V1 names a path to the file it opens when `..` leaves through a link", async () => {
+    const root = await realpath(await tempDir("och-link-"));
     await mkdir(join(root, "far", "inner"), { recursive: true });
     await symlink(join(root, "far", "inner"), join(root, "link"));
     await writeFile(join(root, "far", "a.ts"), "far");
     await writeFile(join(root, "a.ts"), "near");
-    const seen = async (path: string) => (await v1("read", { filePath: path })).record.paths();
-    const events = (path: string) => V1_EVENTS.map((event) => `${event} ${path}`);
-    // An existing file and a new one. Both are in `far`, not in `root`.
-    const path = `${root}/link/../a.ts`;
-    expect(await seen(path)).toEqual(events(path));
-    const created = `${root}/link/../new.ts`;
-    const write = await v1("write", { filePath: created, content: "new" });
-    expect(await write.record.paths()).toEqual(events(created));
-    // Also when a folder before the link does not exist. A write creates it.
-    const late = `${root}/missing/../link/../new.ts`;
-    const lateWrite = await v1("write", { filePath: late, content: "new" });
-    expect(await lateWrite.record.paths()).toEqual(events(late));
-    // Any other `..` is worked out: without a link, inside one, or in a missing folder.
-    expect(await seen(`${root}/far/../a.ts`)).toEqual(events(join(root, "a.ts")));
-    // Also after a link to a folder beside it, where both ways name the same file.
     await symlink(join(root, "far"), join(root, "beside"));
-    expect(await seen(`${root}/beside/../a.ts`)).toEqual(events(join(root, "a.ts")));
     await mkdir(join(root, "far", "inner", "sub"));
-    expect(await seen(`${root}/link/sub/../b.ts`)).toEqual(events(join(root, "link/b.ts")));
-    expect(await seen(`${root}/missing/../a.ts`)).toEqual(events(join(root, "a.ts")));
-    // OpenCode 2 always works it out.
+    // Files that the reads below open, so each one really gets both events.
+    await writeFile(join(root, "far", "inner", "a.ts"), "inner");
+    await writeFile(join(root, "far", "inner", "b.ts"), "inner");
+    await mkdir(join(root, "other", "inner"), { recursive: true });
+    await symlink(join(root, "other", "inner"), join(root, "far", "second"));
+    await symlink(join(root, "other"), join(root, "far", "suffix"));
+    await symlink(join(root, "far", "a.ts"), join(root, "far", "alias.ts"));
+    await symlink(join(root, "absent"), join(root, "unavailable"));
+
+    const unavailable = { filePath: `${root}/unavailable/../a.ts` };
+    const failed = await v1("read", unavailable, { directory: root, beforeOnly: true });
+    expect(await failed.record.paths()).toEqual([`PreToolUse ${join(root, "a.ts")}`]);
+    expect(failed.input).toEqual(unavailable);
+
+    const edit = { filePath: `${root}/link/../a.ts`, oldString: "far", newString: "changed" };
+    const edited = await v1("edit", edit, { directory: root });
+    expect(await edited.record.paths()).toEqual(
+      V1_EVENTS.map((event) => `${event} ${join(root, "far/a.ts")}`)
+    );
+    expect(edited.input).toEqual(edit);
+
+    const cases = [
+      { path: `${root}/link/../a.ts`, file: join(root, "far/a.ts"), tool: "read" },
+      { path: `${root}/link/../new.ts`, file: join(root, "far/new.ts"), tool: "write" },
+      {
+        path: `${root}/missing/../link/../new.ts`,
+        file: join(root, "far/new.ts"),
+        tool: "write",
+      },
+      {
+        path: `${root}/link/../missing/new.ts`,
+        file: join(root, "far/missing/new.ts"),
+        tool: "write",
+      },
+      // A missing folder after the jump keeps it.
+      { path: `${root}/link/../missing/../new.ts`, file: join(root, "far/new.ts"), tool: "write" },
+      {
+        path: `${root}/link/../second/./../new.ts`,
+        file: join(root, "other/new.ts"),
+        tool: "write",
+      },
+      // A link after the jump stays in the path.
+      {
+        path: `${root}/link/../suffix/new.ts`,
+        file: join(root, "far/suffix/new.ts"),
+        tool: "write",
+      },
+      {
+        path: `${root}/link/../suffix/inner/../newdir/x.ts`,
+        file: join(root, "far/suffix/newdir/x.ts"),
+        tool: "write",
+      },
+      { path: `${root}/link/../suffix/inner/..`, file: join(root, "far/suffix"), tool: "read" },
+      {
+        path: `${root}/far/second/../../beside/a.ts`,
+        file: join(root, "beside/a.ts"),
+        tool: "read",
+      },
+      { path: `${root}/link/../alias.ts`, file: join(root, "far/alias.ts"), tool: "read" },
+      { path: `${root}/far/../a.ts`, file: join(root, "a.ts"), tool: "read" },
+      { path: `${root}/beside/../a.ts`, file: join(root, "a.ts"), tool: "read" },
+      { path: `${root}/link/sub/../b.ts`, file: join(root, "link/b.ts"), tool: "read" },
+      { path: `${root}/missing/../a.ts`, file: join(root, "a.ts"), tool: "write" },
+      { path: `${root}/link/a.ts`, file: join(root, "link/a.ts"), tool: "read" },
+      { path: "link/../a.ts", file: join(root, "a.ts"), tool: "read" },
+    ];
+    for (const { path, file, tool } of cases) {
+      const input = { filePath: path, ...(tool === "write" ? { content: "new" } : { offset: 1 }) };
+      const run = await v1(tool, input, { directory: root });
+      expect(await run.record.paths(), path).toEqual(V1_EVENTS.map((event) => `${event} ${file}`));
+      expect(run.input).toEqual(input);
+    }
+
+    // An `if` rule is matched against the new path, so one for the written form stops running.
+    const through = { filePath: `${root}/link/../a.ts` };
+    const old = await v1("read", through, { directory: root, rule: "Read(/a.ts)" });
+    expect(await old.record.paths()).toEqual([]);
+    const replaced = await v1("read", through, { directory: root, rule: "Read(/far/a.ts)" });
+    expect(await replaced.record.paths()).toEqual(
+      V1_EVENTS.map((event) => `${event} ${join(root, "far/a.ts")}`)
+    );
+    const bare = await v1("read", through, { directory: root, rule: "Read(a.ts)" });
+    expect(await bare.record.paths()).toEqual(
+      V1_EVENTS.map((event) => `${event} ${join(root, "far/a.ts")}`)
+    );
+    // `multiedit` opens the path like the other file tools. A patch works `..` out lexically.
+    const multi = await v1("multiedit", { ...through, edits: [] }, { directory: root });
+    expect(await multi.record.paths()).toEqual(
+      V1_EVENTS.map((event) => `${event} ${join(root, "far/a.ts")}`)
+    );
+    const patchText = `*** Begin Patch\n*** Add File: ${through.filePath}\n+x\n*** End Patch`;
+    const patched = await v1("apply_patch", { patchText }, { directory: root });
+    expect(await patched.record.paths()).toEqual(
+      V1_EVENTS.map((event) => `${event} ${join(root, "a.ts")}`)
+    );
+
+    // Also start at the process directory so the link exists from either starting point.
+    const directory = process.cwd();
+    const relativePath = `${relative(directory, join(root, "link"))}/../a.ts`;
+    const calls = claudeToolCalls("read", { filePath: relativePath }, "v1", [], {
+      directory,
+      home: join(root, "home"),
+    });
+    expect(calls[0]?.input.file_path).toEqual(join(root, "a.ts"));
+
     const two = await v2("read", { path: `${root}/link/../a.ts` });
     expect(await two.record.paths()).toEqual(V2_EVENTS.map((e) => `${e} ${join(root, "a.ts")}`));
     await two.dispose();
@@ -171,9 +264,9 @@ describe("file_path in Claude hook payloads", () => {
     expect(await two.record.paths()).toEqual(V2_EVENTS.map((event) => `${event} ${underHome}`));
     await two.dispose();
     // OpenCode 1 opens a file in a folder named `~`, which is not under home.
-    const other = await v1("read", { filePath: path }, "Read(~/.env)");
+    const other = await v1("read", { filePath: path }, { rule: "Read(~/.env)" });
     expect(await other.record.paths()).toEqual([]);
-    const same = await v1("read", { filePath: path }, "Read(./~/.env)");
+    const same = await v1("read", { filePath: path }, { rule: "Read(./~/.env)" });
     const inProject = join(same.directory, path);
     expect(await same.record.paths()).toEqual(V1_EVENTS.map((event) => `${event} ${inProject}`));
   });
