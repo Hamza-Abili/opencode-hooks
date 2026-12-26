@@ -312,6 +312,15 @@ function filePath(value: Record<string, unknown>, dialect: Dialect): unknown {
   return dialect === "v1" ? (value.filePath ?? value.path) : (value.path ?? value.filePath);
 }
 
+/**
+ * The model an OpenCode 2 subagent call names, as `provider/model#variant`. Hooks get
+ * it without the variant, and an `anthropic` model without the provider.
+ */
+function subagentModel(value: unknown, dialect: Dialect): string | undefined {
+  if (dialect !== "v2" || typeof value !== "string" || value === "") return undefined;
+  return value.replace(/#.*$/, "").replace(/^anthropic\//, "");
+}
+
 /** Translate an OpenCode tool input into the shape a Claude hook expects. */
 export function claudeToolInput(
   opencodeTool: string,
@@ -368,12 +377,15 @@ export function claudeToolInput(
     case "webfetch":
       return { url: value.url, format: value.format };
     case "task":
-    case "subagent":
+    case "subagent": {
+      const model = subagentModel(value.model, dialect);
       return {
         description: value.description,
         prompt: value.prompt,
         subagent_type: value.subagent_type ?? value.agent,
+        ...(model === undefined ? {} : { model }),
       };
+    }
     default:
       return value;
   }

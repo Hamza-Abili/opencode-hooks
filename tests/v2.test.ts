@@ -377,6 +377,42 @@ describe("V2 adapter", () => {
     expect(event.input).toEqual({ command: "echo changed", timeout: 10 });
   });
 
+  test("subagent hooks see the requested model before and after the call", async () => {
+    const out = join(await tempDir("och-model-"), "payloads.jsonl");
+    const record = { type: "command", command: `line=$(cat); echo "$line" >> '${out}'` };
+    const hooks = [{ matcher: "Agent", hooks: [record] }];
+    const { fake } = await setupContext({ hooks: { PreToolUse: hooks, PostToolUse: hooks } });
+    const input = {
+      agent: "explore",
+      description: "d",
+      prompt: "p",
+      model: "anthropic/claude-haiku-4-5#high",
+    };
+    const call = { sessionID: "root", agent: "build", messageID: "m", id: "c", tool: "subagent" };
+    await fake.hooks.get("execute.before")?.({ ...call, input });
+    await fake.hooks.get("execute.after")?.({
+      ...call,
+      input,
+      status: "completed",
+      result: { content: [{ type: "text", text: "ok" }] },
+    });
+    const seen = ((await readTextFile(out)) ?? "")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line))
+      .map((payload) => [payload.hook_event_name, payload.tool_input]);
+    const sent = {
+      description: "d",
+      prompt: "p",
+      subagent_type: "explore",
+      model: "claude-haiku-4-5",
+    };
+    expect(seen).toEqual([
+      ["PreToolUse", sent],
+      ["PostToolUse", sent],
+    ]);
+  });
+
   test("UserPromptSubmit adds context", async () => {
     const { fake } = await setupContext({
       hooks: {

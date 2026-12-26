@@ -61,6 +61,38 @@ describe("claudeToolInput", () => {
     expect(claudeToolInput("custom", { a: 1 })).toEqual({ a: 1 });
   });
 
+  test("passes the model an OpenCode 2 subagent call names, without effort", () => {
+    const call = { agent: "explore", description: "d", prompt: "p" };
+    const sent = { description: "d", prompt: "p", subagent_type: "explore" };
+    const model = (name: unknown) => claudeToolInput("subagent", { ...call, model: name });
+    expect(model("anthropic/claude-haiku-4-5")).toStrictEqual({
+      ...sent,
+      model: "claude-haiku-4-5",
+    });
+    // A variant such as an effort level is not part of the model's name.
+    expect(model("anthropic/claude-opus-4-5#high")).toStrictEqual({
+      ...sent,
+      model: "claude-opus-4-5",
+    });
+    expect(model("openai/gpt-5.2#low")).toStrictEqual({ ...sent, model: "openai/gpt-5.2" });
+    // Only the provider called `anthropic` is left out.
+    for (const name of [
+      "my-anthropic/claude-x",
+      "anthropic-proxy/claude-x",
+      "openrouter/anthropic/claude-x",
+    ]) {
+      expect(model(name)).toStrictEqual({ ...sent, model: name });
+    }
+    for (const none of [undefined, "", 5]) expect(model(none)).toStrictEqual(sent);
+  });
+
+  test("sends no model for OpenCode 1, whose task tool takes none", () => {
+    const call = { description: "d", prompt: "p", subagent_type: "explore" };
+    expect(claudeToolInput("task", { ...call, model: "anthropic/claude-x" }, "v1")).toStrictEqual(
+      call
+    );
+  });
+
   test("supports the V1 filePath dialect", () => {
     expect(
       claudeToolInput("edit", { filePath: "a.ts", oldString: "a", newString: "b" }, "v1")
