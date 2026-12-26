@@ -241,7 +241,7 @@ Codex matches plain tool names and `|`-separated names exactly. Other patterns u
 
 | Event | V2 | V1 | Notes |
 | --- | --- | --- | --- |
-| `SessionStart` | yes | yes | Context is injected before the first model call. After a compaction, `compact`-matched hooks run and their context is part of the system prompt of every later request of the conversation, until the next compaction (V2 `context` hook, V1 system transform). It is kept in memory, so it is gone when OpenCode restarts, reloads (`/reload`), unloads an idle project or moves the session to another folder. OpenCode 1 does not tell plugins about a move, so there a session that moves away and comes back gets the context it had in that folder. A fork does not get the context of the session it was made from. Undoing the messages back to before a compaction brings back the context from before it. The context of the last 32 hook runs is kept for that. On V1, the requests for titles and compaction summaries get it too, because OpenCode 1 passes them through the same transform. On V2, those requests and `generate` calls, such as the `/goal` reviewer's, do not get it, and neither does OpenCode's own `claude-agent` provider, which copies the system prompt before plugins add to it. |
+| `SessionStart` | yes | yes | See [SessionStart sources](#sessionstart-sources). After a compaction, `compact`-matched hooks run and their context is part of the system prompt of every later request of the conversation, until the next compaction (V2 `context` hook, V1 system transform). It is kept in memory, so it is gone when OpenCode restarts, reloads (`/reload`), unloads an idle project or moves the session to another folder. OpenCode 1 does not tell plugins about a move, so there a session that moves away and comes back gets the context it had in that folder. A fork does not get the context of the session it was made from. Undoing the messages back to before a compaction brings back the context from before it. The context of the last 32 hook runs is kept for that. On V1, the requests for titles and compaction summaries get it too, because OpenCode 1 passes them through the same transform. On V2, those requests and `generate` calls, such as the `/goal` reviewer's, do not get it, and neither does OpenCode's own `claude-agent` provider, which copies the system prompt before plugins add to it. |
 | `UserPromptSubmit` | yes | yes | Can add context or block; V1 blocks by throwing before the turn. |
 | `PreToolUse` | yes | yes | Deny, ask, allow and `updatedInput`. `allow` means the hook has no objection; OpenCode's own permission rules still apply. V1 has no interactive ask, so `ask` is denied. For a shell call with its own `workdir`, the hooks of that call (also `PostToolUse`, `PostToolUseFailure` and `PermissionRequest`) receive the folder as `cwd`, while the hook command still starts in the project folder. OpenCode 2's experimental `machines` feature is not covered: a `machine:/path` folder is read as a folder name under the project folder, and the `cd` tool is not followed. A folder that another plugin changes with `shell.create.before` is not followed either, and in a workspace (sandbox) location `~` is expanded with this machine's home, not the sandbox's. |
 | `PermissionRequest` | yes | no | V2 only. Runs only for real OpenCode permission asks, never overriding a deny rule and never on automatic allows, through V2's permission `evaluate` hook. V1 declares `permission.ask` in its types, but the 1.19.5 host never triggers it, so V1 does not decide this event. `updatedInput` and `updatedPermissions` are reported and ignored. Exit code 2 is not a decision; `onFailure: "block"` denies. Prompt handlers are skipped (trace only). |
@@ -269,7 +269,7 @@ doctor lists them explicitly; they are never silently dropped.
 
 | Event | V2 | V1 | Notes |
 | --- | --- | --- | --- |
-| `SessionStart` | yes | yes | Context is injected before the first model call, and after a compaction it is kept as for Claude. Only `startup` and `compact` sources are emitted; `resume`/`clear`/`fork` matchers never run. |
+| `SessionStart` | yes | yes | See [SessionStart sources](#sessionstart-sources). After a compaction, context is kept as for Claude. |
 | `UserPromptSubmit` | yes | yes | Can add context or block. |
 | `PreToolUse` | yes | yes | Deny, allow and `updatedInput` for `Bash`/MCP; structured edit/write inputs are approximate. |
 | `PostToolUse` | yes | partial | Context and result replacement; `continue: false` replaces the result and continues. V1 `tool.execute.after` is success-only, so failed Bash calls are not covered. |
@@ -284,6 +284,28 @@ Codex events recognised but **not** executed: `PermissionRequest`,
 `PreModelRequest`, `PostModelRequest`, `Interrupt`. `mcp_tool` handlers are
 parsed and reported but not dispatched. `prompt`/`agent` handlers are skipped
 by Codex itself and are reported here too. Codex has no HTTP handler.
+
+### SessionStart sources
+
+On OpenCode 2, the plugin sets the initial `source` before matching the
+session's SessionStart hooks on the first prompt with text or the first
+primary model request handled by that plugin instance. A prompt with
+no text, such as an attachment-only prompt, can reach SessionStart
+through its primary model request.
+
+- `resume` if OpenCode recorded an outcome for an earlier run.
+- `fork` if OpenCode records a fork and no outcome. This includes a fork
+  whose first run was cut off after it saved a reply.
+- `resume` if the available history contains an assistant message and the
+  session has neither an outcome nor a fork record.
+- `startup` otherwise. This includes restarting a session without a fork
+  record before it saves an outcome or an assistant message.
+
+A failed source lookup also reports `startup` and shows a status message.
+A `startup` matcher skips sessions that report `resume` or `fork`. Use
+`startup|resume|fork` to cover all three initial sources, or omit the
+matcher to include `compact` too. OpenCode 1 reports `startup` on first use
+and `compact` after compaction.
 
 ### Handler types
 

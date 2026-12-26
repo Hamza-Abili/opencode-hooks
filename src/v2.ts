@@ -66,7 +66,12 @@ interface V2Context {
       callback: (event: Json) => Promise<void> | void,
       options?: Json
     ): Promise<Disposable>;
-    get(input: { sessionID: string }): Promise<{ parentID?: string; agent?: string }>;
+    get(input: { sessionID: string }): Promise<{
+      parentID?: string;
+      agent?: string;
+      outcome?: unknown;
+      fork?: unknown;
+    }>;
     context?(input: { sessionID: string }): Promise<unknown>;
     synthetic(input: { sessionID: string; text: string }): Promise<unknown>;
     interrupt(input: { sessionID: string; resume?: boolean }): Promise<unknown>;
@@ -461,7 +466,7 @@ export async function setup(
     const contexts: string[] = [];
     if (!current.started) {
       current.started = true;
-      const started = await startSession(sessionID, "startup");
+      const started = await startSession(sessionID);
       for (const message of started.decision.systemMessages) host.status?.(message);
       if (started.decision.stop) {
         throw new Error(started.decision.stopReason ?? "stopped by hook");
@@ -685,10 +690,35 @@ export async function setup(
 
   // SessionStart context ----------------------------------------------------
   /** Run the SessionStart hooks. After a compaction, Claude injects their context again. */
-  function startSession(sessionID: string, source: "startup" | "compact") {
+  async function startSession(sessionID: string, source?: "compact") {
     const scope = scopeFor(sessionID);
-    const payload = sessionStartPayload("SessionStart", scope, directory, source);
+    const start = source ?? (await startSource(sessionID));
+    const payload = sessionStartPayload("SessionStart", scope, directory, start);
     return runHooks(runtime, "SessionStart", { claude: payload, codex: payload }, scope);
+  }
+
+  /** Classify the first SessionStart for this session from the host's records. */
+  async function startSource(sessionID: string): Promise<"startup" | "resume" | "fork"> {
+    if (!hasHooks("SessionStart")) return "startup";
+    let cause = "no message list";
+    try {
+      const session = await ctx.session.get({ sessionID });
+      if (session.outcome) return "resume";
+      // A fresh fork inherits replies from its original session.
+      if (session.fork) return "fork";
+      // A shutdown can leave a reply without a recorded outcome.
+      const result = await readSession(sessionID);
+      const messages = Array.isArray(result) ? result : object(result).data;
+      if (Array.isArray(messages)) {
+        return messages.some((message) => stringField(message, "type") === "assistant")
+          ? "resume"
+          : "startup";
+      }
+    } catch (error) {
+      cause = error instanceof Error ? error.message : String(error);
+    }
+    status(`SessionStart reports "startup", the session could not be read (${cause})`);
+    return "startup";
   }
 
   /** The messages of a session, from its newest compaction on. */
@@ -713,7 +743,7 @@ export async function setup(
     if (ctx.session.context !== undefined && hasHooks("SessionStart")) {
       await current.context.follow();
     }
-    const starting = current.started ? undefined : startSession(sessionID, "startup");
+    const starting = current.started ? undefined : startSession(sessionID);
     if (starting !== undefined) {
       current.started = true;
       // Requests can overlap, so all wait for this run.

@@ -19,8 +19,8 @@ interface Host {
   dispose(): Promise<void>;
 }
 
-/** A `startup` hook that says STARTUP, and a `compact` hook that says what the file holds. */
-async function sessionStartHooks(startup = "echo STARTUP") {
+/** An initial hook that says STARTUP, and a `compact` hook that says what the file holds. */
+async function sessionStartHooks(matcher: "startup" | "resume", startup = "echo STARTUP") {
   const file = join(await tempDir("och-context-"), "say");
   const runs = `${file}.runs`;
   await writeFile(runs, "");
@@ -33,7 +33,7 @@ async function sessionStartHooks(startup = "echo STARTUP") {
     settings: {
       hooks: {
         SessionStart: [
-          { matcher: "startup", hooks: [{ type: "command", command: startup }] },
+          { matcher, hooks: [{ type: "command", command: startup }] },
           { matcher: "compact", hooks: [{ type: "command", command: compact }] },
         ],
       },
@@ -92,7 +92,7 @@ interface V2Host extends Host {
 }
 
 async function v2(startup?: string): Promise<V2Host> {
-  const { say, ran, settings } = await sessionStartHooks(startup);
+  const { say, ran, settings } = await sessionStartHooks("resume", startup);
   const feed = eventFeed();
   const { fake, directory, dispose } = await setupContext(settings, feed.events);
   const compactions: Compaction[] = [];
@@ -154,7 +154,7 @@ async function v2(startup?: string): Promise<V2Host> {
 }
 
 async function v1(startup?: string): Promise<Host> {
-  const { say, settings } = await sessionStartHooks(startup);
+  const { say, settings } = await sessionStartHooks("startup", startup);
   const directory = await tempDir("och-context-v1-");
   await writeJson(join(directory, ".claude", "settings.json"), settings);
   const hooks = await server({ directory }, { trust: "all" }, { home: join(directory, "home") });

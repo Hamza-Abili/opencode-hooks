@@ -164,6 +164,13 @@ user can read.
   a rule written as `~/x` still means a file under home. The `path` of `Grep`
   and `Glob` stays as written, and Codex hooks still get the path as the model
   wrote it.
+- On OpenCode 2, a `SessionStart` hook with a `startup` matcher skips
+  sessions reported as `resume` or `fork`. Use `startup|resume|fork` to
+  cover those sessions too, or omit the matcher to include compactions.
+  After a restart, a session without a fork record, an outcome or an
+  assistant message in its available history still reports `startup`.
+  A fork interrupted before its first outcome reports `fork`. A failed
+  source lookup reports `startup` and shows a status message.
 - On V2, code mode (`execute`) runs every `tools.*` call through the tool
   hooks under the tool's own name, and so does a top-level call to a tool
   that OpenCode offers only in code mode. Some code-mode operations are not
