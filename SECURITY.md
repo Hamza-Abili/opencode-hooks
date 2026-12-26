@@ -172,9 +172,11 @@ user can read.
   sessions reported as `resume` or `fork`. Use `startup|resume|fork` to
   cover those sessions too, or omit the matcher to include compactions.
   After a restart, a session without a fork record, an outcome or an
-  assistant message in its available history still reports `startup`.
-  A fork interrupted before its first outcome reports `fork`. A failed
-  source lookup reports `startup` and shows a status message.
+  assistant message in its active history (after the newest completed
+  compaction) still reports `startup`, even if older assistant messages
+  exist before a compaction. `clear` is never emitted. A fork interrupted
+  before its first outcome reports `fork`. A failed source lookup reports
+  `startup` and shows a status message.
 - On V2, code mode (`execute`) runs every `tools.*` call through the tool
   hooks under the tool's own name, and so does a top-level call to a tool
   that OpenCode offers only in code mode. Some code-mode operations are not

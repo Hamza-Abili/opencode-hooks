@@ -317,7 +317,8 @@ function filePath(value: Record<string, unknown>, dialect: Dialect): unknown {
  */
 function subagentModel(value: unknown, dialect: Dialect): string | undefined {
   if (dialect !== "v2" || typeof value !== "string" || value === "") return undefined;
-  return value.replace(/#.*$/, "").replace(/^anthropic\//, "");
+  const model = value.replace(/#.*$/, "").replace(/^anthropic\//, "");
+  return model === "" ? undefined : model;
 }
 
 /** Translate an OpenCode tool input into the shape a Claude hook expects. */

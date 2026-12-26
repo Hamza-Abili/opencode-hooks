@@ -442,7 +442,7 @@ describe("a V2 session that is moved", () => {
     await host.dispose();
   });
 
-  test("does not get startup context from before the move", async () => {
+  test("does not get initial context from before the move", async () => {
     const host = await v2();
     expect(await host.request()).toContain("STARTUP");
     await host.move();
@@ -599,7 +599,7 @@ describe.each([
     await host.dispose();
   });
 
-  test("requests that overlap at the start share one run of the startup hook", async () => {
+  test("requests that overlap at the start share one run of the initial hook", async () => {
     const runs = join(await tempDir("och-runs-"), "runs");
     const host = await start(`echo run >> '${runs}'; echo STARTUP`);
     for (const system of await Promise.all([host.request(), host.request()])) {
@@ -610,7 +610,7 @@ describe.each([
     await host.dispose();
   });
 
-  test("a startup hook that stops the session stops only the first of them", async () => {
+  test("an initial hook that stops the session stops only the first of them", async () => {
     const output = { additionalContext: "UNUSED", hookEventName: "SessionStart" };
     const stop = { continue: false, stopReason: "halt", hookSpecificOutput: output };
     const host = await start(`echo '${JSON.stringify(stop)}'`);
@@ -620,7 +620,7 @@ describe.each([
     await host.dispose();
   });
 
-  test("startup context of a session without a prompt stays until a compaction", async () => {
+  test("initial context of a session without a prompt stays until a compaction", async () => {
     const host = await start();
     await host.say("RULES");
     const first = await host.request();

@@ -83,7 +83,10 @@ describe("claudeToolInput", () => {
     ]) {
       expect(model(name)).toStrictEqual({ ...sent, model: name });
     }
-    for (const none of [undefined, "", 5]) expect(model(none)).toStrictEqual(sent);
+    // Values that leave no model name send no field.
+    for (const none of [undefined, "", 5, "#high", "anthropic/", "anthropic/#x"]) {
+      expect(model(none)).toStrictEqual(sent);
+    }
   });
 
   test("sends no model for OpenCode 1, whose task tool takes none", () => {
