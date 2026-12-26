@@ -257,7 +257,13 @@ export async function server(
         if (skillID !== undefined) current.skills.add(skillID);
       }
       const claudeName = claudeToolName(event.tool);
-      const calls = claudeToolCalls(event.tool, output.args, "v1", [], { directory, home });
+      const calls = claudeToolCalls(
+        event.tool,
+        output.args,
+        "v1",
+        [],
+        runtime.hasEvent("PreToolUse") ? { directory, home } : undefined
+      );
       const codexName = codexEnabled ? codexToolName(event.tool) : "";
       const codexInput = codexEnabled ? codexToolInput(event.tool, output.args, "v1") : {};
       const toolScope = scopeFor(event.sessionID);
@@ -311,7 +317,13 @@ export async function server(
       if (typeof event.sessionID !== "string") return;
       runtime.noteActivity(event.sessionID);
       const claudeName = claudeToolName(event.tool);
-      const calls = claudeToolCalls(event.tool, event.args, "v1", [], { directory, home });
+      const calls = claudeToolCalls(
+        event.tool,
+        event.args,
+        "v1",
+        [],
+        runtime.hasEvent("PostToolUse") ? { directory, home } : undefined
+      );
       const codexName = codexEnabled ? codexToolName(event.tool) : "";
       const codexInput = codexEnabled ? codexToolInput(event.tool, event.args, "v1") : {};
       const toolScope = scopeFor(event.sessionID);

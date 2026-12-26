@@ -481,9 +481,12 @@ not control.
 - As in Claude, `file_path` is a full path for `Read`, `Edit` and `Write`, also
   when the model wrote a relative one. It is the path OpenCode uses: a relative
   one starts at the project folder, and only V2 expands `~`. A `..` is worked
-  out, except in an absolute path on V1 where it comes after a symbolic link and
-  the result would name another file: that path stays as written. Symbolic links
-  are not resolved, and a `skill://` address in a V2 `Read` stays as it is. The
+  out. In an absolute path of a V1 file tool other than `apply_patch`, a `..`
+  after a symbolic link that leads to another folder goes where the system
+  goes, to the parent of the folder the link points to. This follows the
+  folders as they are when the hook runs, and the path is not fully resolved:
+  it can still pass through a symbolic link. A `skill://` address in a V2
+  `Read` stays as it is. The
   `path` of `Grep` and `Glob` stays as the model wrote it. Three V2 cases are
   not followed: a workspace (sandbox) location, where `~` is still expanded with
   this machine's home, the experimental `machines` feature, where a

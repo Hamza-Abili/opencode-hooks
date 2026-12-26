@@ -155,10 +155,14 @@ user can read.
   through. A guard that compares a relative path such as `.env` with the whole
   `file_path` no longer matches: compare the full path, match its end
   (`*/.env`), or use an `if` rule such as `Edit(.env)`, which matches both.
-  Symbolic links are not resolved: a link to a protected file arrives under
-  the link's own path, and on V1 an absolute path with `..` after a link stays
-  as written. A guard that must hold against links should resolve `file_path`
-  with `realpath`, not lexically. The README lists the V2 cases where OpenCode
+  On V1, when a `..` after a symbolic link leads to another folder, in an
+  absolute path of a file tool other than `apply_patch`, hooks receive a path
+  through the link's target, as the folders are when the hook runs. An
+  existing guard written for the path as the model wrote it may no longer
+  match there, so it may stop running: write it for the path hooks now
+  receive. Symbolic links are not fully resolved, so a guard that must hold
+  against links should resolve `file_path` with `realpath`, not lexically.
+  The README lists the V2 cases where OpenCode
   opens another file than the one reported. On V1, a file tool call for `~/x`
   matches as OpenCode 1 opens it, a file in a folder named `~` in the project;
   a rule written as `~/x` still means a file under home. The `path` of `Grep`

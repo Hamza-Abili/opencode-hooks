@@ -56,30 +56,29 @@ function linkTarget(path: string): string | undefined {
 }
 
 /**
- * Whether a `..` in an absolute path comes after a link and leads somewhere else than
- * without the link. The system goes to the parent of the folder the link points to.
- */
-function leavesThroughLink(path: string): boolean {
-  let folder = parse(path).root;
-  for (const part of path.slice(folder.length).split(sep)) {
-    const before = folder;
-    folder = join(folder, part);
-    if (part !== "..") continue;
-    const target = linkTarget(before);
-    // A folder that does not exist has no link to follow, but a later one can.
-    if (target === undefined) continue;
-    if (dirname(target) !== linkTarget(folder)) return true;
-  }
-  return false;
-}
-
-/**
- * The full path of a read, edit or write. OpenCode 1 opens an absolute path as it is
- * written, so it stays that way when working out a `..` would name another file.
+ * The full path of a read, edit or write. OpenCode 1 opens an absolute path as written,
+ * so a `..` after a link goes to the parent of the folder the link points to. Where
+ * that is another folder than the written path suggests, the walk goes on from there.
+ * The result leads to the opened file, but it can still pass through a link.
  */
 function openedPath(path: string, project: Project): string {
-  const asWritten = project.dialect === "v1" && isAbsolute(path) && leavesThroughLink(path);
-  return asWritten ? path : hostPath(path, project);
+  if (project.dialect !== "v1" || !isAbsolute(path)) return hostPath(path, project);
+
+  let current = parse(path).root;
+  for (const part of path.slice(current.length).split(sep)) {
+    const next = join(current, part);
+    if (part === "..") {
+      // Bun folds dots before realpath, so look up the folder before taking the step.
+      const target = linkTarget(current);
+      if (target !== undefined && dirname(target) !== linkTarget(next)) {
+        current = dirname(target);
+        continue;
+      }
+    }
+    // A folder may not exist yet, but a later link can still be followed.
+    current = next;
+  }
+  return current;
 }
 
 /**
