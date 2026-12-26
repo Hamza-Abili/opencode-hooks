@@ -399,14 +399,18 @@ describe("V2 adapter", () => {
     const seen = ((await readTextFile(out)) ?? "")
       .trim()
       .split("\n")
-      .map((line) => JSON.parse(line).tool_input);
+      .map((line) => JSON.parse(line))
+      .map((payload) => [payload.hook_event_name, payload.tool_input]);
     const sent = {
       description: "d",
       prompt: "p",
       subagent_type: "explore",
       model: "claude-haiku-4-5",
     };
-    expect(seen).toEqual([sent, sent]);
+    expect(seen).toEqual([
+      ["PreToolUse", sent],
+      ["PostToolUse", sent],
+    ]);
   });
 
   test("UserPromptSubmit adds context", async () => {
