@@ -1,6 +1,6 @@
 {
   "name": "@hamzaabili/opencode-hooks",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "OpenCode V1 + V2 plugin: run Claude Code and Codex hooks natively, with dialect-specific parsing, trust, timeouts, structured decisions and a compatibility doctor. Zero runtime dependencies.",
   "type": "module",
   "license": "MIT",

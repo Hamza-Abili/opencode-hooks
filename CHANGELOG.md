@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.10.0
+
+Contributions from @aaron13100 (#41, #42, #43). It changes which SessionStart
+hooks run on resumed and forked sessions and what file path V1 hooks see;
+read "Behaviour changes" before upgrading.
+
+- On OpenCode 2, the initial `SessionStart` now reports the actual initial
+  source instead of always `startup` (#41): `resume` when OpenCode recorded an
+  outcome for an earlier run, `fork` for a fork without an outcome, `resume`
+  when the active history (the messages after the newest completed compaction)
+  contains an assistant message, and `startup` otherwise. The first prompt
+  and the first primary model request share the lookup; a failed lookup
+  reports `startup` and logs a status message. `clear` is never emitted.
+  Codex SessionStart hooks receive the same sources; V1 still reports only
+  `startup` and `compact`.
+- On OpenCode 2, Claude tool hooks for a subagent call now receive the
+  requested `model` (#42): OpenCode's `provider/model` ID with the `#variant`
+  removed and the `anthropic/` prefix dropped for Anthropic models
+  (`claude-haiku-4-5`); no field is sent when no model was named. `updatedInput`
+  for a subagent is still ignored with a warning; V1 and Codex are unchanged.
+- On OpenCode 1, Claude file-tool hooks (`Read`, `Edit`, `Write`, `multiedit`)
+  now report the file OpenCode 1 opens for an absolute path with `..` after a
+  symbolic link (#43): the path follows the link target's parent as the
+  filesystem resolves it when the hook runs, instead of staying as written.
+  `apply_patch`, relative paths, V2 and Codex are unchanged. Path resolution
+  only runs when the corresponding Claude PreToolUse/PostToolUse hook exists.
+
+Behaviour changes:
+
+- On V2, a `SessionStart` hook matched only to `startup` now skips resumed and
+  forked sessions. Hooks that relied on running on every initial session
+  should use `startup|resume|fork` (or omit the matcher to include `compact`).
+  Classification uses the session's active history after its newest completed
+  compaction: a restarted session whose recorded outcome is missing and whose
+  active history has no assistant message still reports `startup`, even if
+  older assistant messages exist before a compaction.
+- On V1, a Claude file-tool hook for an absolute path with `..` after a
+  symbolic link can now receive a different path than before (through the
+  link's target parent), and path-based `if` rules can match the new spelling
+  instead of the old one. A guard written for the path as the model wrote it
+  may stop matching there; guards that must hold against symlinks should
+  resolve `file_path` with `realpath`.
+- V2 Claude subagent hook inputs now include `model` when the call names one,
+  with the variant removed and the `anthropic/` provider prefix dropped. Hooks
+  that assumed no `model` field or a full `provider/model` value for Anthropic
+  should account for this.
+
 ## 0.9.0
 
 Contribution from @aaron13100 (#39). It changes which requests get
