@@ -69,14 +69,18 @@ describe("claudeToolInput", () => {
       ...sent,
       model: "claude-haiku-4-5",
     });
-    // The variant is OpenCode's effort setting, which Claude's tool input does not carry.
+    // A variant such as an effort level is not part of the model's name.
     expect(model("anthropic/claude-opus-4-5#high")).toStrictEqual({
       ...sent,
       model: "claude-opus-4-5",
     });
     expect(model("openai/gpt-5.2#low")).toStrictEqual({ ...sent, model: "openai/gpt-5.2" });
     // Only the provider called `anthropic` is left out.
-    for (const name of ["my-anthropic/claude-x", "openrouter/anthropic/claude-x"]) {
+    for (const name of [
+      "my-anthropic/claude-x",
+      "anthropic-proxy/claude-x",
+      "openrouter/anthropic/claude-x",
+    ]) {
       expect(model(name)).toStrictEqual({ ...sent, model: name });
     }
     for (const none of [undefined, "", 5]) expect(model(none)).toStrictEqual(sent);
