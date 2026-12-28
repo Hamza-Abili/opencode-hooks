@@ -260,6 +260,8 @@ export interface Host {
 }
 
 export interface RunScope {
+  /** Leave background context for this session without waking it. Omitted on V1. */
+  readonly deliverContext?: (text: string) => void;
   readonly sessionID: string;
   readonly agent?: string;
   readonly permissionMode?: string;

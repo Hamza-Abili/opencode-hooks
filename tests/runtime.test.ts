@@ -597,24 +597,6 @@ describe("HookRuntime decisions", () => {
       expect(await settled(messages)).toContain("exit=1,");
     });
 
-    test("asyncRewake output on exit 0 is not used, as with async", async () => {
-      const directory = await tempDir("och-bg-");
-      const done = join(directory, "done");
-      const output = {
-        hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: "x" },
-      };
-      const command = `echo '${JSON.stringify(output)}'; touch '${done}'`;
-      expect((await run(command, {})).decision.additionalContext).toEqual(["x"]);
-      await Bun.file(done).delete();
-      const { decision, messages } = await run(command, { asyncRewake: true });
-      expect(decision.additionalContext).toEqual([]);
-      for (let i = 0; i < 200 && !(await Bun.file(done).exists()); i += 1) await Bun.sleep(20);
-      expect(await Bun.file(done).exists()).toBe(true);
-      // Leave time for the process to exit and a message to appear.
-      await Bun.sleep(200);
-      expect(messages).toEqual([]);
-    });
-
     test("a hook without either flag still blocks", async () => {
       expect((await run("echo no >&2; exit 2", {})).decision.blocked).toBe(true);
     });
@@ -912,6 +894,19 @@ describe("HookRuntime decisions", () => {
     expect(runtime.report().pendingTrust).toHaveLength(1);
     expect(runtime.report().pendingTrust[0]).toContain("test source");
     expect(runtime.report().pendingTrust[0]?.split(" ")[0]).toHaveLength(64);
+  });
+
+  test("report warns that an untrusted asyncRewake Stop hook can reach the model", async () => {
+    const { runtime } = await setup(
+      [source([{ event: "Stop", group: { hooks: [cmd("echo ok", { asyncRewake: true })] } }])],
+      { trust: "user" }
+    );
+    await runtime.prefetchTrust();
+    expect(runtime.report().pendingTrust).toEqual([
+      expect.stringContaining(
+        "test source: echo ok [asyncRewake: runs in the background, on OpenCode 2 its output can reach the model]"
+      ),
+    ]);
   });
 
   test("report ignores unsupported handlers when aggregating trust", async () => {

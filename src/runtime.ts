@@ -2,10 +2,11 @@ import { appendFile, mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { matchesCodexTool } from "./codex/matcher.ts";
 import { mergeCodexDecisions, parseCodexCommandOutput } from "./codex/output.ts";
-import { runCommand } from "./exec.ts";
+import { type ExecResult, runCommand } from "./exec.ts";
 import { runHttp } from "./http.ts";
 import { isToolEvent, type MatchContext, matchesIf, matchesTool, toolNames } from "./matcher.ts";
 import {
+  backgroundContext,
   type DecisionInput,
   mergeDecisions,
   parseCommandOutput,
@@ -380,6 +381,22 @@ export class HookRuntime {
     }
   }
 
+  /** Pass on what a finished background hook has for the model. */
+  private deliverContext({ handler, source }: Execution, result: ExecResult, scope: RunScope) {
+    if (scope.deliverContext === undefined) return;
+    // `error` is set when the hook was stopped or never started.
+    if (result.timedOut || result.error !== undefined) return;
+    if (handler.type === "command" && handler.asyncRewake === true && result.exitCode === 2) return;
+    if (result.stdoutTruncated) {
+      this.input.host.status?.(
+        `async hook ${source.label} printed more than maxOutputBytes to stdout, its output is not used`
+      );
+      return;
+    }
+    const text = backgroundContext(result.stdout).join("\n\n");
+    if (text.length > 0) scope.deliverContext(text);
+  }
+
   private async execute(
     execution: Execution,
     event: HookEventName,
@@ -479,6 +496,7 @@ export class HookRuntime {
                 `async hook ${execution.source.label} failed (exit=${result.exitCode}, timeout=${result.timedOut})`
               );
             }
+            this.deliverContext(execution, result, scope);
           })
           .catch(() => undefined)
           .finally(() => this.onceRunning.delete(key));

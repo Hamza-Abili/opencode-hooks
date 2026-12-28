@@ -100,12 +100,14 @@ export async function lines(directory: string, log = "log.jsonl") {
 }
 
 /** What `run` printed with `console.error`, which is how V2 reports a status line. */
-export async function capturedErrors(run: () => Promise<void>): Promise<string> {
+export async function capturedErrors(
+  run: (seen: readonly string[]) => Promise<void>
+): Promise<string> {
   const original = console.error;
   const seen: string[] = [];
   console.error = (...args: unknown[]) => void seen.push(args.join(" "));
   try {
-    await run();
+    await run(seen);
   } finally {
     console.error = original;
   }

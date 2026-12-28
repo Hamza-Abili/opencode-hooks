@@ -6,6 +6,9 @@ import { handler, options, source, tempDir } from "./helpers.ts";
 
 const command = handler({ type: "command", command: "echo ok" });
 
+const SYNC_0_10_0 = "31f80eb92d2e134884e6dacb252e5b1ea177a213b6b3123ab5c58481e9857828";
+const BACKGROUND_0_10_0 = "213708b791683a7f2386a27e0b5b5eb565452f5622077c461503084b789df3e8";
+
 describe("hookFingerprint", () => {
   test("is stable and changes when the command changes", () => {
     const a = source([]);
@@ -43,11 +46,25 @@ describe("hookFingerprint", () => {
     const base = hookFingerprint(a, command, "PreToolUse");
     expect(hookFingerprint(a, blocking, "PreToolUse")).not.toBe(base);
     expect(hookFingerprint(a, asyncHook, "PreToolUse")).not.toBe(base);
-    // `asyncRewake` alone also runs in the background, where the hook can no longer block.
+    // Only `asyncRewake` asks to wake the model, so approving one does not approve the other.
     const rewake = handler({ type: "command", command: "echo ok", asyncRewake: true });
-    expect(hookFingerprint(a, rewake, "PreToolUse")).toBe(
-      hookFingerprint(a, asyncHook, "PreToolUse")
-    );
+    const both = handler({ type: "command", command: "echo ok", async: true, asyncRewake: true });
+    const rewakePrint = hookFingerprint(a, rewake, "PreToolUse");
+    expect(rewakePrint).not.toBe(base);
+    expect(rewakePrint).not.toBe(hookFingerprint(a, asyncHook, "PreToolUse"));
+    expect(hookFingerprint(a, both, "PreToolUse")).toBe(rewakePrint);
+  });
+
+  test("approvals from 0.10.0 stay valid for synchronous hooks only", () => {
+    // Fingerprints computed by 0.10.0 for this source.
+    const a = source([], { id: "fixture", path: "/fixture/settings.json" });
+    const of = (flags: Record<string, unknown>) =>
+      hookFingerprint(a, handler({ type: "command", command: "echo ok", ...flags }), "Stop");
+    expect(of({})).toBe(SYNC_0_10_0);
+    expect(of({ async: false, asyncRewake: false })).toBe(SYNC_0_10_0);
+    for (const flags of [{ async: true }, { asyncRewake: true }]) {
+      expect(of(flags)).not.toBe(BACKGROUND_0_10_0);
+    }
   });
 
   test("ignores presentation-only fields", () => {
@@ -87,6 +104,42 @@ describe("hookSummary", () => {
       handler({ type: "http", url: "https://exa mple.com/hook?token=supersecret" })
     );
     expect(invalid).not.toContain("supersecret");
+  });
+});
+
+describe("background hooks in the trust prompt", () => {
+  test.each([
+    ["async", { async: true }],
+    ["asyncRewake", { asyncRewake: true }],
+    ["asyncRewake", { async: true, asyncRewake: true }],
+  ] as const)("the summary, details and message name %s", async (name, flags) => {
+    const dir = await tempDir();
+    const asked: Array<{ summary: string; details?: string; message: string }> = [];
+    const manager = new TrustManager(
+      options({ trust: "prompt", trustFile: join(dir, "trust.json") }),
+      dir,
+      {},
+      {
+        directory: dir,
+        home: dir,
+        env: {},
+        assertTrust: async (input) => {
+          asked.push(input);
+          return true;
+        },
+      }
+    );
+    const hook = handler({ type: "command", command: "echo ok", ...flags });
+    const untrusted = source([], { trustedByDefault: false });
+    await manager.isTrusted(untrusted, hook, "Stop", undefined, "ses");
+    const note = `[${name}: runs in the background, on OpenCode 2 its output can reach the model]`;
+    expect(hookSummary(hook)).toBe(`echo ok ${note}`);
+    expect(asked).toHaveLength(1);
+    expect(asked[0]?.summary).toBe(`echo ok ${note}`);
+    expect(asked[0]?.details).toBe(`${note}\necho ok`);
+    expect(asked[0]?.message).toContain(
+      `wants to run this command (1 line, 7 bytes):\n\n${note}\necho ok\n\nApproval covers`
+    );
   });
 });
 
