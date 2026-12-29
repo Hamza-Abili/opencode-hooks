@@ -72,6 +72,7 @@ interface V2Context {
       agent?: string;
       outcome?: unknown;
       fork?: unknown;
+      metadata?: Json;
     }>;
     context?(input: { sessionID: string }): Promise<unknown>;
     synthetic(input: { sessionID: string; text: string; resume?: boolean }): Promise<unknown>;
@@ -280,11 +281,18 @@ export async function setup(
       },
     });
     const background = new BackgroundContext({
-      isSubagent: async () => (await ctx.session.get({ sessionID })).parentID !== undefined,
-      leave: async (text) => {
-        // The session may have been deleted during the subagent lookup.
-        if (sessions.get(sessionID) !== created) return;
-        return ctx.session.synthetic({ sessionID, text: contextBlock(text), resume: false });
+      recipient: async () => {
+        const info = await ctx.session.get({ sessionID });
+        if (info.parentID !== undefined) return "subagent";
+        return info.metadata?.homeMemoryMaintenance === true ? "maintenance" : "ordinary";
+      },
+      isCurrent: () => !controller.signal.aborted && sessions.get(sessionID) === created,
+      leave: (text, resume) =>
+        ctx.session.synthetic({ sessionID, text: contextBlock(text), resume }),
+      countWake: (events) => {
+        const counted = runtime.countWake(sessionID, events);
+        if (counted.includes("Stop")) created.stopActive = true;
+        return counted.length > 0;
       },
       status,
     });
@@ -360,9 +368,9 @@ export async function setup(
       agent: current.agent,
       permissionMode: current.agent === "plan" ? "plan" : "default",
       activeSkills: current.skills,
-      deliverContext: (text) => {
+      deliverContext: (text, wake) => {
         // An imported session can reuse the ID while a command is running.
-        if (sessions.get(sessionID) === current) void current.background.add(text);
+        if (sessions.get(sessionID) === current) void current.background.add({ text, wake });
       },
     };
   };
@@ -469,7 +477,6 @@ export async function setup(
     debug("prompt hook", event.sessionID);
     const prompt = object(event.prompt);
     const text = typeof prompt.text === "string" ? prompt.text : "";
-    if (text.length === 0) return;
     const sessionID = typeof event.sessionID === "string" ? event.sessionID : "";
     if (sessionID.length === 0) return;
     const current = tracked(sessionID);
@@ -480,8 +487,14 @@ export async function setup(
       return;
     }
     current.synthetic = undefined;
-    current.stopActive = false;
-    runtime.noteTurn(sessionID);
+    // OpenCode marks scheduled prompts with schedule or automation, depending on version.
+    const { sessionOrigin, schedule, automation } = object(event.metadata);
+    const typed = (sessionOrigin ?? automation ?? schedule) === undefined;
+    if (runtime.noteTurn(sessionID, { typed })) {
+      current.stopActive = false;
+    }
+    // The hooks below need text. An image-only prompt also resets the counters.
+    if (text.length === 0) return;
     const contexts: string[] = [];
     if (!current.started) {
       current.started = true;
@@ -755,7 +768,7 @@ export async function setup(
     const sessionID = typeof event.sessionID === "string" ? event.sessionID : "";
     if (sessionID.length === 0) return;
     const current = tracked(sessionID);
-    // A model request means any pending Stop continuation was delivered (or
+    // A primary model request means any pending Stop continuation was delivered (or
     // never re-entered the prompt hook); a later real prompt with the same
     // text must not be mistaken for it.
     current.synthetic = undefined;
@@ -842,16 +855,27 @@ export async function setup(
     if (sessionID.length === 0) return;
     const current = sessions.get(sessionID);
     if (current === undefined || !current.started) return;
+    // Consume the flag before yielding. An interrupted callback can finish after a later wake.
+    const stopActive = current.stopActive;
+    current.stopActive = false;
     const info = await ctx.session.get({ sessionID }).catch(() => undefined);
     const parentID = info?.parentID ?? current.parentID;
     const agent = info?.agent ?? current.agent ?? "general";
     const isChild = parentID !== undefined;
     const eventName = isChild ? "SubagentStop" : "Stop";
-    const stopScope = scopeFor(sessionID, current);
+    // A queued prompt can reset the counters while the Stop hooks are running.
+    let ignoreStopBlock: string | undefined;
+    if (options.allowAsyncWake && !isChild) {
+      if (info === undefined) ignoreStopBlock = "Could not read the session at Stop";
+      else if (info.metadata?.homeMemoryMaintenance === true) {
+        ignoreStopBlock = "OpenCode is maintaining memory";
+      }
+    }
+    const stopScope = { ...scopeFor(sessionID, current), ignoreStopBlock };
     const payload = isChild
       ? subagentPayload(eventName, stopScope, directory, sessionID, agent)
-      : stopPayload(eventName, stopScope, directory, current.stopActive);
-    if (isChild) payload.stop_hook_active = current.stopActive;
+      : stopPayload(eventName, stopScope, directory, stopActive);
+    if (isChild) payload.stop_hook_active = stopActive;
     // Reading the session costs a host call, so do it only when a hook will run.
     if (runtime.hasEvent(eventName) || runtime.hasEvent(eventName, "codex")) {
       const reply = await finalReply(sessionID);
@@ -864,10 +888,7 @@ export async function setup(
       stopScope
     );
     for (const message of result.decision.systemMessages) host.status?.(message);
-    if (result.decision.stop) {
-      current.stopActive = false;
-      return;
-    }
+    if (result.decision.stop) return;
     if (result.decision.blocked) {
       current.stopActive = true;
       const text = result.decision.reason ?? "Continue.";
@@ -882,7 +903,6 @@ export async function setup(
       await ctx.session.synthetic({ sessionID, text });
       return;
     }
-    current.stopActive = false;
   });
 
   // Async lifecycle events --------------------------------------------------
@@ -948,12 +968,17 @@ export async function setup(
           continue;
         }
         if (event.type === "session.moved") {
+          const moved = sessions.get(sessionID);
           const destination = object(data.location);
           const movedDirectory = destination.directory !== directory;
-          if (movedDirectory || destination.workspaceID !== ctx.location?.workspaceID) {
-            // Only the plugin at the destination sees the end of the turn.
-            void sessions.get(sessionID)?.background.turnEnded();
+          const departed = movedDirectory || destination.workspaceID !== ctx.location?.workspaceID;
+          // Both locations in a move can refer to the destination if it published the event.
+          if (options.allowAsyncWake) runtime.exhaustWakeBudget(sessionID);
+          if (moved !== undefined && (options.allowAsyncWake || departed)) {
+            // A late Stop callback may have recorded text already consumed elsewhere.
+            moved.synthetic = undefined;
           }
+          if (departed) void moved?.background.turnEnded(false);
           if (movedDirectory) {
             // If the session comes back, the context can predate the last compaction.
             tracked(sessionID).context.clear();
@@ -1018,7 +1043,13 @@ export async function setup(
             )
           );
         }
-        void sessions.get(sessionID)?.background.turnEnded();
+        const completed = event.type === "session.execution.succeeded";
+        // This copy may have loaded after the last model request.
+        const ended =
+          completed && options.allowAsyncWake ? tracked(sessionID) : sessions.get(sessionID);
+        // The continuation of a Stop hook may not have come. The next prompt is not it.
+        if (ended !== undefined && !completed) ended.synthetic = undefined;
+        void ended?.background.turnEnded(completed);
       }
     })().catch(() => undefined);
   }

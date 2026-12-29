@@ -1,13 +1,22 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
-import { defaultTrustFile, hookFingerprint, hookSummary, TrustManager } from "../src/trust.ts";
+import {
+  defaultTrustFile,
+  hookDetails,
+  hookFingerprint,
+  hookSummary,
+  MAX_PROMPT_DETAIL_BYTES,
+  TrustManager,
+} from "../src/trust.ts";
 import { readJsonFile } from "../src/util.ts";
-import { handler, options, source, tempDir } from "./helpers.ts";
+import { handler, host, options, source, tempDir } from "./helpers.ts";
 
 const command = handler({ type: "command", command: "echo ok" });
 
 const SYNC_0_10_0 = "31f80eb92d2e134884e6dacb252e5b1ea177a213b6b3123ab5c58481e9857828";
 const BACKGROUND_0_10_0 = "213708b791683a7f2386a27e0b5b5eb565452f5622077c461503084b789df3e8";
+const ASYNC_0_11_0 = "9ab9b4090da940d4ec6a1aa2245e61368dcdbfdf8a87b155d0a813c724c4a52d";
+const ASYNC_REWAKE_0_11_0 = "f6419a21d39b1bf43973b81511167ed593054fd060610a03d0f235ae089b28e9";
 
 describe("hookFingerprint", () => {
   test("is stable and changes when the command changes", () => {
@@ -67,6 +76,34 @@ describe("hookFingerprint", () => {
     }
   });
 
+  test("an asyncRewake approval from 0.11.0 is rejected, sync and async ones stay valid", async () => {
+    // Fingerprints computed by 0.11.0 for this source, when no hook could wake the model.
+    const a = source([], {
+      id: "fixture",
+      path: "/fixture/settings.json",
+      trustedByDefault: false,
+    });
+    const state = async (approved: string, flags: Record<string, unknown>) => {
+      const dir = await tempDir();
+      const trustFile = join(dir, "trust.json");
+      const entry = { source: "fixture", label: "fixture", summary: "echo ok", addedAt: "" };
+      await Bun.write(
+        trustFile,
+        JSON.stringify({ version: 1, fingerprints: { [approved]: entry } })
+      );
+      const hook = handler({ type: "command", command: "echo ok", ...flags });
+      const stored = new TrustManager(options({ trustFile }), dir, {}, host(dir));
+      await stored.prefetch();
+      const listed = new TrustManager(options({ trusted: [approved] }), dir, {}, host(dir));
+      return [stored.state(a, hook, "Stop"), listed.state(a, hook, "Stop")];
+    };
+    expect(await state(SYNC_0_10_0, {})).toEqual(["trusted", "trusted"]);
+    expect(await state(ASYNC_0_11_0, { async: true })).toEqual(["trusted", "trusted"]);
+    for (const flags of [{ asyncRewake: true }, { async: true, asyncRewake: true }]) {
+      expect(await state(ASYNC_REWAKE_0_11_0, flags)).toEqual(["untrusted", "untrusted"]);
+    }
+  });
+
   test("ignores presentation-only fields", () => {
     const a = source([]);
     const noisy = handler({
@@ -108,38 +145,79 @@ describe("hookSummary", () => {
 });
 
 describe("background hooks in the trust prompt", () => {
+  const deliver = "on OpenCode 2 its output can reach the model";
+  const wake = `${deliver} and, with allowAsyncWake, start a turn`;
+  const discard = "its output is discarded";
   test.each([
-    ["async", { async: true }],
-    ["asyncRewake", { asyncRewake: true }],
-    ["asyncRewake", { async: true, asyncRewake: true }],
-  ] as const)("the summary, details and message name %s", async (name, flags) => {
+    ["async", "Stop", { async: true }, deliver],
+    ["asyncRewake", "Stop", { asyncRewake: true }, wake],
+    ["asyncRewake", "Stop", { async: true, asyncRewake: true }, wake],
+    ["asyncRewake", "UserPromptSubmit", { asyncRewake: true }, deliver],
+    ["async", "SubagentStart", { async: true }, discard],
+    ["asyncRewake", "SubagentStart", { asyncRewake: true }, discard],
+    ["async", "SubagentStop", { async: true }, discard],
+    ["asyncRewake", "SubagentStop", { asyncRewake: true }, discard],
+    ["async", "SessionEnd", { async: true }, discard],
+    ["asyncRewake", "SessionEnd", { asyncRewake: true }, discard],
+  ] as const)(
+    "the summary, details and message describe %s on %s",
+    async (name, event, flags, output) => {
+      const dir = await tempDir();
+      const asked: Array<{ summary: string; details?: string; message: string }> = [];
+      const manager = new TrustManager(
+        options({ trust: "prompt", trustFile: join(dir, "trust.json") }),
+        dir,
+        {},
+        {
+          directory: dir,
+          home: dir,
+          env: {},
+          assertTrust: async (input) => {
+            asked.push(input);
+            return true;
+          },
+        }
+      );
+      const hook = handler({ type: "command", command: "echo é", ...flags });
+      const untrusted = source([], { trustedByDefault: false });
+      await manager.isTrusted(untrusted, hook, event, undefined, "ses");
+      const note = `[${name}: runs in the background, ${output}]`;
+      expect(asked).toHaveLength(1);
+      expect(asked[0]?.summary).toBe(`echo é ${note}`);
+      const shown = `${note}\necho é`;
+      expect(hookDetails(hook, event)).toBe(shown);
+      expect(asked[0]?.details).toBe(shown);
+      expect(asked[0]?.message).toContain(
+        `wants to run this command (2 lines, ${Buffer.byteLength(shown)} bytes):\n\n${note}\necho é\n\nApproval covers`
+      );
+    }
+  );
+
+  test.each([
+    ["at the limit", 0, 1],
+    ["one byte over it", 1, 0],
+  ] as const)("the size limit counts the note, %s", async (_name, extra, prompts) => {
     const dir = await tempDir();
-    const asked: Array<{ summary: string; details?: string; message: string }> = [];
+    let asked = 0;
     const manager = new TrustManager(
       options({ trust: "prompt", trustFile: join(dir, "trust.json") }),
       dir,
       {},
       {
-        directory: dir,
-        home: dir,
-        env: {},
-        assertTrust: async (input) => {
-          asked.push(input);
+        ...host(dir),
+        assertTrust: async () => {
+          asked += 1;
           return true;
         },
       }
     );
-    const hook = handler({ type: "command", command: "echo ok", ...flags });
+    const note = `[async: runs in the background, ${deliver}]\n`;
+    // "é" is one character and two bytes.
+    const command = `é${"x".repeat(MAX_PROMPT_DETAIL_BYTES - note.length - 2 + extra)}`;
+    const hook = handler({ type: "command", command, async: true });
     const untrusted = source([], { trustedByDefault: false });
-    await manager.isTrusted(untrusted, hook, "Stop", undefined, "ses");
-    const note = `[${name}: runs in the background, on OpenCode 2 its output can reach the model]`;
-    expect(hookSummary(hook)).toBe(`echo ok ${note}`);
-    expect(asked).toHaveLength(1);
-    expect(asked[0]?.summary).toBe(`echo ok ${note}`);
-    expect(asked[0]?.details).toBe(`${note}\necho ok`);
-    expect(asked[0]?.message).toContain(
-      `wants to run this command (1 line, 7 bytes):\n\n${note}\necho ok\n\nApproval covers`
-    );
+    expect(await manager.isTrusted(untrusted, hook, "Stop", undefined)).toBe(prompts === 1);
+    expect(asked).toBe(prompts);
   });
 });
 

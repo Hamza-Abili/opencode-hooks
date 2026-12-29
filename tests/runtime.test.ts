@@ -514,8 +514,38 @@ describe("HookRuntime decisions", () => {
     expect(first.decision.blocked).toBe(true);
     const second = await runtime.run("Stop", {}, scope);
     expect(second.decision.blocked).toBe(false);
-    expect(second.decision.systemMessages.join("\n")).toContain("allowing the session to stop");
+    expect(second.decision.systemMessages.join("\n")).toContain("Ignoring the Stop hook's block");
   });
+
+  test.each([
+    ["V2 Stop with wake-ups enabled", "Stop", true, true, false],
+    ["V2 Stop with wake-ups disabled", "Stop", false, true, true],
+    ["V1 Stop with wake-ups enabled", "Stop", true, false, true],
+    ["V2 SubagentStop with wake-ups enabled", "SubagentStop", true, true, true],
+  ] as const)(
+    "a cold %s hook uses the applicable continuation limits",
+    async (_label, event, allowAsyncWake, v2, blocked) => {
+      const group = { hooks: [cmd('echo \'{"decision":"block","reason":"retry"}\'')] };
+      const { runtime } = await setup([source([{ event, group }], { trustedByDefault: true })], {
+        allowAsyncWake,
+      });
+      runtime.noteTurn(scope.sessionID, { typed: false });
+      const result = await runtime.run(
+        event,
+        {},
+        {
+          ...scope,
+          deliverContext: v2 ? () => undefined : undefined,
+        }
+      );
+      expect(result.decision.blocked).toBe(blocked);
+      if (!blocked) {
+        expect(result.decision.systemMessages).toEqual([
+          "No Stop continuation budget until a real user prompt. Ignoring the Stop hook's block to avoid a loop.",
+        ]);
+      }
+    }
+  );
 
   test("noteActivity resets the Stop guard", async () => {
     const { runtime } = await setup(
@@ -904,9 +934,40 @@ describe("HookRuntime decisions", () => {
     await runtime.prefetchTrust();
     expect(runtime.report().pendingTrust).toEqual([
       expect.stringContaining(
-        "test source: echo ok [asyncRewake: runs in the background, on OpenCode 2 its output can reach the model]"
+        "test source: echo ok [asyncRewake: runs in the background, on OpenCode 2 its output can reach the model and, with allowAsyncWake, start a turn]"
       ),
     ]);
+  });
+
+  test("report lists wake capability only for an eligible event", async () => {
+    const wake = { type: "command", command: "echo wake", asyncRewake: true } as const;
+    const group = { hooks: [wake] };
+    const { runtime } = await setup([
+      source([
+        { event: "UserPromptSubmit", group },
+        { event: "Stop", group },
+      ]),
+    ]);
+    const [prompt, stop] = runtime.report().pendingTrust;
+    expect(prompt).toContain("asyncRewake");
+    expect(prompt).not.toContain("start a turn");
+    expect(stop).toContain("start a turn");
+  });
+
+  test.each([
+    ["SubagentStart", "async", { async: true }],
+    ["SubagentStart", "asyncRewake", { asyncRewake: true }],
+    ["SubagentStop", "async", { async: true }],
+    ["SubagentStop", "asyncRewake", { asyncRewake: true }],
+    ["SessionEnd", "async", { async: true }],
+    ["SessionEnd", "asyncRewake", { asyncRewake: true }],
+  ] as const)("report describes discarded %s output for %s", async (event, mode, flags) => {
+    const { runtime } = await setup([
+      source([{ event, group: { hooks: [cmd("echo output", flags)] } }]),
+    ]);
+    expect(runtime.report().pendingTrust[0]).toContain(
+      `[${mode}: runs in the background, its output is discarded]`
+    );
   });
 
   test("report ignores unsupported handlers when aggregating trust", async () => {

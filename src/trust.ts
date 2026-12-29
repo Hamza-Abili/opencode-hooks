@@ -27,21 +27,35 @@ interface TrustStore {
 
 const EMPTY_STORE: TrustStore = { version: 1, fingerprints: {} };
 
-/**
- * How a hook runs in the background. `false` for a synchronous hook keeps the
- * fingerprint it always had. The names differ from the `true` that both kinds
- * shared up to 0.10.0, when their output was not used.
- */
+/** How a hook runs in the background, or `false` for a synchronous hook. */
 function backgroundMode(handler: CommandHook): "async" | "asyncRewake" | false {
   if (handler.asyncRewake === true) return "asyncRewake";
   return handler.async === true ? "async" : false;
 }
 
 /** What approving a background hook allows beyond running its command. */
-function backgroundNote(handler: HookHandler): string | undefined {
+function backgroundNote(handler: HookHandler, event?: string): string | undefined {
   const mode = handler.type === "command" && backgroundMode(handler);
   if (mode === false) return undefined;
-  return `[${mode}: runs in the background, on OpenCode 2 its output can reach the model]`;
+  if (event === "SubagentStart" || event === "SubagentStop" || event === "SessionEnd") {
+    return `[${mode}: runs in the background, its output is discarded]`;
+  }
+  const wakes =
+    mode === "asyncRewake" && event !== "UserPromptSubmit"
+      ? " and, with allowAsyncWake, start a turn"
+      : "";
+  return `[${mode}: runs in the background, on OpenCode 2 its output can reach the model${wakes}]`;
+}
+
+/**
+ * What an approval of this hook covers when it runs in the background. A new
+ * capability needs a new value, so that older approvals do not include it:
+ * both kinds were `true` up to 0.10.0, when their output was not used, and
+ * `asyncRewake` was its own name in 0.11.0, when it could not start a turn.
+ */
+function backgroundApproval(handler: CommandHook): "async" | "asyncRewake:wake" | false {
+  const mode = backgroundMode(handler);
+  return mode === "asyncRewake" ? "asyncRewake:wake" : mode;
 }
 
 function fingerprintPayload(handler: HookHandler): unknown {
@@ -54,7 +68,7 @@ function fingerprintPayload(handler: HookHandler): unknown {
         shell: handler.shell ?? null,
         if: handler.if ?? null,
         onFailure: handler.onFailure ?? null,
-        async: backgroundMode(handler),
+        async: backgroundApproval(handler),
       };
     case "http":
       return {
@@ -115,12 +129,16 @@ function commandText(handler: Extract<HookHandler, { type: "command" }>): string
 
 /**
  * Full, redacted hook text for approval UIs: every line of the command (with
- * exec-form arguments quoted), the full prompt, or the HTTP target.
+ * exec-form arguments quoted), the full prompt, or the HTTP target. A line
+ * above the command of a background hook says what its output can do.
  */
-export function hookDetails(handler: HookHandler): string {
+export function hookDetails(handler: HookHandler, event?: string): string {
   switch (handler.type) {
-    case "command":
-      return redact(commandText(handler));
+    case "command": {
+      const note = backgroundNote(handler, event);
+      const command = redact(commandText(handler));
+      return note === undefined ? command : `${note}\n${command}`;
+    }
     case "prompt":
       return redact(handler.prompt);
     default:
@@ -128,10 +146,10 @@ export function hookDetails(handler: HookHandler): string {
   }
 }
 
-export function hookSummary(handler: HookHandler): string {
+export function hookSummary(handler: HookHandler, event?: string): string {
   switch (handler.type) {
     case "command": {
-      const note = backgroundNote(handler);
+      const note = backgroundNote(handler, event);
       const command = summaryLine(redact(commandText(handler)));
       return note === undefined ? command : `${command} ${note}`;
     }
@@ -338,7 +356,7 @@ export class TrustManager {
     const assertTrust = this.host.assertTrust;
     if (assertTrust === undefined) return false;
 
-    const details = hookDetails(handler);
+    const details = hookDetails(handler, event);
     const bytes = Buffer.byteLength(details, "utf8");
     if (bytes > MAX_PROMPT_DETAIL_BYTES) {
       this.host.status?.(
@@ -349,21 +367,19 @@ export class TrustManager {
     const lines = details.split(/\r?\n/).length;
     const dialect = source.dialect === "codex" ? "Codex" : "Claude Code";
     const kind = handler.type === "command" ? "command" : handler.type;
-    const note = backgroundNote(handler);
-    const shown = note === undefined ? details : `${note}\n${details}`;
     const ok = await assertTrust({
       sessionID,
       fingerprint,
       source: source.id,
-      summary: hookSummary(handler),
-      details: shown,
-      message: `${dialect} ${event} hook from ${source.label} (${source.path}) wants to run this ${kind} (${lines} line${lines === 1 ? "" : "s"}, ${bytes} bytes):\n\n${shown}\n\nApproval covers this exact text, not the contents of files it runs. Trust only hooks you have reviewed.`,
+      summary: hookSummary(handler, event),
+      details,
+      message: `${dialect} ${event} hook from ${source.label} (${source.path}) wants to run this ${kind} (${lines} line${lines === 1 ? "" : "s"}, ${bytes} bytes):\n\n${details}\n\nApproval covers this exact text, not the contents of files it runs. Trust only hooks you have reviewed.`,
     });
     if (!ok) return false;
     await this.approve(fingerprint, {
       source: source.id,
       label: source.label,
-      summary: hookSummary(handler),
+      summary: hookSummary(handler, event),
       addedAt: new Date().toISOString(),
     });
     return true;

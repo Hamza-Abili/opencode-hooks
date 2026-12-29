@@ -200,6 +200,7 @@ export interface Options {
   readonly disabledEvents: readonly HookEventName[];
   readonly allowHttpHooks: boolean;
   readonly allowPromptHooks: boolean;
+  readonly allowAsyncWake: boolean;
   readonly httpAllowlist: readonly string[];
   readonly inheritEnv: boolean;
   readonly env: Readonly<Record<string, string>>;
@@ -260,9 +261,11 @@ export interface Host {
 }
 
 export interface RunScope {
-  /** Leave background context for this session without waking it. Omitted on V1. */
-  readonly deliverContext?: (text: string) => void;
+  /** Leave context for this session. With a wake event it may start a turn. Omitted on V1. */
+  readonly deliverContext?: (text: string, wake?: HookEventName) => void;
   readonly sessionID: string;
+  /** Why this Stop callback cannot continue the session with a block. */
+  readonly ignoreStopBlock?: string;
   readonly agent?: string;
   readonly permissionMode?: string;
   readonly activeSkills?: ReadonlySet<string>;
