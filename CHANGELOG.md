@@ -1,9 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.11.0
 
-On OpenCode 2, background Claude hooks can now give the model context (#44).
-Read "Behaviour changes" before upgrading.
+Contribution from @aaron13100 (#47). On OpenCode 2, background Claude hooks
+can now give the model context (#44). Read "Behaviour changes" before
+upgrading.
 
 - `additionalContext` and `systemMessage` from `async` and `asyncRewake`
   command hooks normally reach the model with the next prompt. During a turn
