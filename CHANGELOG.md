@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+On OpenCode 2, background Claude hooks can now give the model context (#44).
+Read "Behaviour changes" before upgrading.
+
+- `additionalContext` and `systemMessage` from `async` and `asyncRewake`
+  command hooks normally reach the model with the next prompt. During a turn
+  they wait until it ends. The plugin leaves them with `resume: false`.
+  If `/compact` comes first or an interrupt resumes waiting input, OpenCode can
+  answer the message then. A subagent does not get the context. Plain text and
+  late decisions are ignored. The plugin drops output on timeout or stdout
+  over `maxOutputBytes`. When it sees a session deletion, it discards pending
+  context from callbacks it already received for that session. On V1 the
+  output is still not used.
+- The text of the trust prompt and the doctor's list of untrusted hooks say
+  when a hook runs in the background. The terminal UI of OpenCode 2.2.1 and
+  2.6.7 does not display the text of the prompt.
+
+Behaviour changes:
+
+- Background hooks need a new approval, on V1 and V2: their fingerprints
+  changed, and `async` and `asyncRewake` now differ. Fingerprints listed in
+  `trusted` must be replaced too. Approvals of synchronous hooks stay valid.
+- Background hooks trusted by their source need no new approval: user and
+  managed ones by default, source IDs in `trusted`, and `trust: "all"`. On V2
+  one that already prints `additionalContext` or `systemMessage` starts to give
+  it to the model after the upgrade.
+
 ## 0.10.0
 
 Contributions from @aaron13100 (#41, #42, #43). It changes which SessionStart

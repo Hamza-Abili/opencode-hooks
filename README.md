@@ -241,7 +241,7 @@ Codex matches plain tool names and `|`-separated names exactly. Other patterns u
 
 | Event | V2 | V1 | Notes |
 | --- | --- | --- | --- |
-| `SessionStart` | yes | yes | See [SessionStart sources](#sessionstart-sources). After a compaction, `compact`-matched hooks run and their context is part of the system prompt of every later request of the conversation, until the next compaction (V2 `context` hook, V1 system transform). It is kept in memory, so it is gone when OpenCode restarts, reloads (`/reload`), unloads an idle project or moves the session to another folder. OpenCode 1 does not tell plugins about a move, so there a session that moves away and comes back gets the context it had in that folder. A fork does not get the context of the session it was made from. Undoing the messages back to before a compaction brings back the context from before it. The context of the last 32 hook runs is kept for that. On V1, the requests for titles and compaction summaries get it too, because OpenCode 1 passes them through the same transform. On V2, those requests and `generate` calls, such as the `/goal` reviewer's, do not get it, and neither does OpenCode's own `claude-agent` provider, which copies the system prompt before plugins add to it. |
+| `SessionStart` | yes | yes | See [SessionStart sources](#sessionstart-sources). After a compaction, `compact`-matched hooks run and the context of the synchronous ones is part of the system prompt of every later request of the conversation, until the next compaction (V2 `context` hook, V1 system transform). It is kept in memory, so it is gone when OpenCode restarts, reloads (`/reload`), unloads an idle project or moves the session to another folder. OpenCode 1 does not tell plugins about a move, so there a session that moves away and comes back gets the context it had in that folder. A fork does not get the context of the session it was made from. Undoing the messages back to before a compaction brings back the context from before it. The context of the last 32 hook runs is kept for that. On V1, the requests for titles and compaction summaries get it too, because OpenCode 1 passes them through the same transform. On V2, those requests and `generate` calls, such as the `/goal` reviewer's, do not get it, and neither does OpenCode's own `claude-agent` provider, which copies the system prompt before plugins add to it. |
 | `UserPromptSubmit` | yes | yes | Can add context or block; V1 blocks by throwing before the turn. |
 | `PreToolUse` | yes | yes | Deny, ask, allow and `updatedInput`. `allow` means the hook has no objection; OpenCode's own permission rules still apply. V1 has no interactive ask, so `ask` is denied. For a shell call with its own `workdir`, the hooks of that call (also `PostToolUse`, `PostToolUseFailure` and `PermissionRequest`) receive the folder as `cwd`, while the hook command still starts in the project folder. OpenCode 2's experimental `machines` feature is not covered: a `machine:/path` folder is read as a folder name under the project folder, and the `cd` tool is not followed. A folder that another plugin changes with `shell.create.before` is not followed either, and in a workspace (sandbox) location `~` is expanded with this machine's home, not the sandbox's. On V2, a subagent call that names a model passes it to the tool hooks as `model`: OpenCode's `provider/model` ID with the `#variant` removed, such as `openai/gpt-5.2`; for `anthropic` models the `anthropic/` prefix is dropped too, so `anthropic/claude-haiku-4-5#high` arrives as `claude-haiku-4-5`. Claude Code sends an alias such as `haiku` there, so a hook that expects the alias has to look for it inside the ID, and a provider-based guard has to treat bare Anthropic names as Anthropic. No `effort` is sent. A call that names no model has no `model` field, and hooks do not see which model OpenCode picks. `updatedInput` cannot change a subagent call: a call that runs keeps the model it named, and the plugin warns that the change was ignored. `Agent(...)` rules still compare only the subagent type. V1's `task` tool takes no model. |
 | `PermissionRequest` | yes | no | V2 only. Runs only for real OpenCode permission asks, never overriding a deny rule and never on automatic allows, through V2's permission `evaluate` hook. V1 declares `permission.ask` in its types, but the 1.19.5 host never triggers it, so V1 does not decide this event. `updatedInput` and `updatedPermissions` are reported and ignored. Exit code 2 is not a decision; `onFailure: "block"` denies. Prompt handlers are skipped (trace only). |
@@ -314,7 +314,7 @@ and `compact` after compaction.
 
 | Type | Claude | Codex | Notes |
 | --- | --- | --- | --- |
-| `command` | yes | yes | JSON on stdin, exit code 2, timeout, `statusMessage`. Claude also supports `args`, `shell`, `once`, `async`, `asyncRewake` (without the wake-up), `onFailure` and `if`. Codex `async` runs synchronously with a warning; Codex `commandWindows` is reported and ignored, so use WSL or a POSIX shell. |
+| `command` | yes | yes | JSON on stdin, exit code 2, timeout, `statusMessage`. Claude also supports `args`, `shell`, `once`, `async` and `asyncRewake` (V2 can deliver their context), `onFailure` and `if`. Codex `async` runs synchronously with a warning; Codex `commandWindows` is reported and ignored, so use WSL or a POSIX shell. |
 | `http` | yes | no | Claude only: POST JSON, header env interpolation, host allowlist, no redirects. |
 | `prompt` | V2 only | no | Claude opt-in with `allowPromptHooks`; Codex parses but does not execute it. |
 | `mcp_tool` | no | no | Both report it as unsupported; it needs an MCP dispatcher the plugin API does not expose. |
@@ -380,11 +380,14 @@ The plugin still applies several boundaries:
   `${CLAUDE_PROJECT_DIR}/.claude/hooks/check.sh` is approved as that command
   line: if the script's contents change (for example after `git pull`), the
   approval still applies. Review referenced scripts, not just the command. The
-  legacy trust filename is retained so Claude approvals survive the upgrade.
+  legacy trust filename is retained so Claude approvals survive the upgrade,
+  except those of background hooks.
 - **Trust prompts show the whole hook.** The V2 prompt message and its
   `command` metadata contain every line of the (redacted) command or prompt,
-  with its line and byte count. Hooks longer than 8 KiB are never approved by
-  prompt; list their fingerprint in `trusted` after reviewing them.
+  with its line and byte count. The terminal UI of OpenCode 2.2.1 and 2.6.7
+  does not display them, so read the hook in its settings file first. Hooks
+  longer than 8 KiB are never approved by prompt; list their fingerprint in
+  `trusted` after reviewing them.
 - **No ambient secrets.** Command hooks receive a small allowlist (`PATH`,
   `HOME`, `USER`, `LANG`, `TERM`, `TMPDIR`, locale variables) plus
   `CLAUDE_PROJECT_DIR`, `CLAUDE_PLUGIN_ROOT`, `CLAUDE_PLUGIN_DATA` and
@@ -436,11 +439,77 @@ not control.
 - When Claude and Codex hooks both rewrite the same `PreToolUse` input, the
   last completed rewrite wins and the conflict is surfaced as a system message.
 - Prompt hooks are opt-in and use an OpenCode model, not Claude.
-- Claude `async` and `asyncRewake` command hooks run in the background and their
-  output is not used, so JSON such as `additionalContext` never reaches the
-  model.
-  `asyncRewake` cannot wake it either: exit 2 only leaves a log line. Use a
-  synchronous hook when the result must affect the turn.
+- Claude `async` and `asyncRewake` command hooks run in the background. On V2,
+  `additionalContext` and `systemMessage` from their JSON output normally
+  reach the model with your next prompt. If the plugin sees that a turn is
+  running when the hook finishes, it keeps them until the turn ends. Claude
+  can already give them to the model in that turn. Then, or at once in an idle
+  session, the plugin leaves them in the session with `resume: false`. The
+  message is saved with the conversation. The terminal UI of OpenCode 2.2.1
+  and 2.6.7 does not show it, but other programs that read the session can.
+  How OpenCode handles it has limits:
+  - A subagent does not get them. A message that waits in a finished subagent
+    can hold back its report to the parent, so the plugin drops them.
+  - Text from separate hooks can reach the model in a different order than
+    the hooks finish.
+  - A prompt that you send while a turn runs joins that turn or is queued
+    behind it. Usually it is answered without them, and they come with the
+    prompt after it. They can come with a queued prompt when you interrupt the
+    turn before it. If other hooks are still checking a prompt when the turn
+    ends, or when a background hook finishes in an idle session, they usually
+    come with that prompt, but when its turn starts at that moment they wait
+    for the end of it.
+  - They reach the model also when another hook blocked the prompt or the tool
+    call that the background hook ran for.
+  - If something else starts work in the session first, such as `/compact`, or
+    `/cd` or `/redo` on OpenCode 2.2.1, OpenCode lets the model answer them
+    then. The same goes for a prompt sent with `delivery: "queue"` to an idle
+    session: the model can answer them first.
+  - When you interrupt, the terminal asks OpenCode to resume waiting steering
+    input. OpenCode can make another model request to answer the message, even
+    if the interrupt reaches the server after the previous turn has ended.
+  - OpenCode also lets the model answer them when the session moves to another
+    folder or workspace during a turn, or while the hook runs and is busy there
+    when the hook finishes. That can take one more model request, and more if
+    the model uses tools for its answer. A prompt sent at the moment the
+    message is left can also take one more request.
+  - If OpenCode compacts the session on its own before it answers the next
+    prompt, the model may see only what the summary kept of them.
+  - They are lost when OpenCode unloads the plugin before the turn ends, for
+    example with `/reload`.
+  - If `/undo` cancels a queued prompt, the waiting context stays in the
+    session. If `/undo` rolls back the conversation instead, OpenCode drops
+    the context after the rollback point when you send your next prompt.
+    On 2.6.7 the terminal can also take back a prompt that you interrupt
+    before the model has answered it with text or a tool call. OpenCode
+    then drops everything that came into the session after that prompt,
+    including the context. If the hook finishes after that, the context
+    waits for your next prompt.
+  - If OpenCode loads the plugin during a turn, the plugin does not know of
+    that turn until its next model request. When a hook finishes before that,
+    the model can get them in the same turn, with one more request.
+  - A background `SessionStart` hook can deliver unchanged text again if it
+    runs on resume, for example after an OpenCode restart. Switching back to a
+    session in the same plugin instance keeps the original `SessionStart` run.
+    Claude usually skips repeated text on resume.
+- For this output the exit code of a background hook does not matter, except
+  that exit 2 of an `asyncRewake` hook only leaves a log line, where Claude
+  wakes the model. The plugin drops the context if the hook times out or
+  prints more than `maxOutputBytes` to stdout. Once the plugin sees a session
+  deletion, it drops pending background output from callbacks it has already
+  received for that session. If you import the same ID, the plugin cannot
+  tell whether a callback that arrives after the import belongs to the old
+  session. It cannot recall a message it has already sent.
+  Plain text is not used, and decisions or rewritten input come too late to
+  apply. Claude ignores `timeout` for `async` hooks, the plugin enforces it.
+  Claude replaces a text of more than 10,000 characters with a preview and the
+  path of a file, the plugin passes on the whole text.
+- The output of background hooks is not used on V1. Use a synchronous hook when
+  the result must affect the turn.
+- After an upgrade from 0.10.0 or earlier, background hooks need a new approval
+  (V1 and V2). Hooks trusted by their source (user and managed ones by default,
+  source IDs in `trusted`, or `trust: "all"`) do not, so on V2 their context
+  starts to reach the model without a prompt.
 - V1 cannot continue a Stop/SubagentStop hook or prompt for trust; see the
   matrices above.
 - `if` rules: Bash rules split commands on `&&`, `||`, `;`, `|`, `&` and
@@ -526,7 +595,8 @@ support and the new name:
 1. Replace `@hamzaabili/opencode-claude-hooks` with
    `@hamzaabili/opencode-hooks` in `opencode.json`.
 2. Keep the same `trust`/`trusted` options. The trust store path is unchanged,
-   so reviewed hooks do not need to be approved again.
+   so reviewed hooks do not need to be approved again, except `async` and
+   `asyncRewake` ones.
 3. Add `"dialects": ["claude-code", "codex"]` and/or `codexSources` when you
    want Codex hooks.
 4. The plugin id changes from `opencode-claude-hooks` to `opencode-hooks`; the

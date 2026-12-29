@@ -1,8 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, stat, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import type { HookHandler, HookSource, Host, Options } from "./types.ts";
-import { runsInBackground } from "./types.ts";
+import type { CommandHook, HookHandler, HookSource, Host, Options } from "./types.ts";
 import { firstLine, redact, sha256, writeFileAtomic } from "./util.ts";
 
 /**
@@ -28,6 +27,23 @@ interface TrustStore {
 
 const EMPTY_STORE: TrustStore = { version: 1, fingerprints: {} };
 
+/**
+ * How a hook runs in the background. `false` for a synchronous hook keeps the
+ * fingerprint it always had. The names differ from the `true` that both kinds
+ * shared up to 0.10.0, when their output was not used.
+ */
+function backgroundMode(handler: CommandHook): "async" | "asyncRewake" | false {
+  if (handler.asyncRewake === true) return "asyncRewake";
+  return handler.async === true ? "async" : false;
+}
+
+/** What approving a background hook allows beyond running its command. */
+function backgroundNote(handler: HookHandler): string | undefined {
+  const mode = handler.type === "command" && backgroundMode(handler);
+  if (mode === false) return undefined;
+  return `[${mode}: runs in the background, on OpenCode 2 its output can reach the model]`;
+}
+
 function fingerprintPayload(handler: HookHandler): unknown {
   switch (handler.type) {
     case "command":
@@ -38,7 +54,7 @@ function fingerprintPayload(handler: HookHandler): unknown {
         shell: handler.shell ?? null,
         if: handler.if ?? null,
         onFailure: handler.onFailure ?? null,
-        async: runsInBackground(handler),
+        async: backgroundMode(handler),
       };
     case "http":
       return {
@@ -114,8 +130,11 @@ export function hookDetails(handler: HookHandler): string {
 
 export function hookSummary(handler: HookHandler): string {
   switch (handler.type) {
-    case "command":
-      return summaryLine(redact(commandText(handler)));
+    case "command": {
+      const note = backgroundNote(handler);
+      const command = summaryLine(redact(commandText(handler)));
+      return note === undefined ? command : `${command} ${note}`;
+    }
     case "http": {
       try {
         const url = new URL(handler.url);
@@ -330,13 +349,15 @@ export class TrustManager {
     const lines = details.split(/\r?\n/).length;
     const dialect = source.dialect === "codex" ? "Codex" : "Claude Code";
     const kind = handler.type === "command" ? "command" : handler.type;
+    const note = backgroundNote(handler);
+    const shown = note === undefined ? details : `${note}\n${details}`;
     const ok = await assertTrust({
       sessionID,
       fingerprint,
       source: source.id,
       summary: hookSummary(handler),
-      details,
-      message: `${dialect} ${event} hook from ${source.label} (${source.path}) wants to run this ${kind} (${lines} line${lines === 1 ? "" : "s"}, ${bytes} bytes):\n\n${details}\n\nApproval covers this exact text, not the contents of files it runs. Trust only hooks you have reviewed.`,
+      details: shown,
+      message: `${dialect} ${event} hook from ${source.label} (${source.path}) wants to run this ${kind} (${lines} line${lines === 1 ? "" : "s"}, ${bytes} bytes):\n\n${shown}\n\nApproval covers this exact text, not the contents of files it runs. Trust only hooks you have reviewed.`,
     });
     if (!ok) return false;
     await this.approve(fingerprint, {

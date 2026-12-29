@@ -21,7 +21,7 @@ committed to a repository you do not control.
   of each hook (V2). A permission `evaluate` hook raises every `claude_hook`
   action to `ask` without downgrading an existing `deny`, so a permissive `*`
   rule cannot silently approve a hook.
-  The prompt shows a fingerprint resource. The message and the `command`
+  The prompt has a fingerprint resource. The message and the `command`
   metadata carry the full redacted command or prompt (every line, with line
   and byte counts). Hooks over 8 KiB are refused in prompt mode; trust them
   by fingerprint after review. Concurrent tool calls share one prompt per
@@ -37,8 +37,17 @@ committed to a repository you do not control.
 
 A fingerprint covers the source path, event, matcher, command, arguments,
 shell, URL, headers, prompt, model, `if` rule, `onFailure` and whether the hook
-runs in the background (`async` or `asyncRewake`).
+runs in the background, as `async` or as `asyncRewake`.
 Editing any of them changes the fingerprint and requires a new approval.
+Background hooks approved in 0.10.0 or earlier need a new approval, because
+their output can now reach the model. This also applies to fingerprints listed
+in `trusted`, on V1 too. The text of the trust prompt and the doctor's list of
+untrusted hooks mark them, but the terminal UI of OpenCode 2.2.1 and 2.6.7
+does not display that text. Hooks trusted by their source get this without a
+new approval: user and managed ones by default, source IDs in `trusted`, and
+`trust: "all"`. The plugin leaves the text with `resume: false`. OpenCode
+can send it to the model if the terminal resumes waiting input during an
+interrupt.
 The fingerprint hashes the command **text**, not the files it executes: a
 hook that runs `${CLAUDE_PROJECT_DIR}/.claude/hooks/check.sh` keeps its
 approval when `check.sh` changes. Review the scripts a hook runs, and do not
@@ -95,7 +104,9 @@ user can read.
 - Command-hook stdout is parsed as JSON when valid. Invalid JSON on exit 0 is
   treated as plain text, matching Claude Code; HTTP and prompt hooks reject
   invalid JSON instead. A malformed deny decision is therefore non-blocking,
-  so test deny hooks.
+  so test deny hooks. For background hooks the first line that is a JSON
+  object without an `async` field is read even when the rest of stdout is not
+  JSON.
 - Prompt hooks use Claude's native `{ok, reason, impossible}` schema. `ok: false`
   rejects the event; `Stop`/`SubagentStop` allow the stop when `impossible` is
   true. Malformed or unrecognized prompt responses are errors, never silent
@@ -121,12 +132,18 @@ user can read.
 - On V2, Claude `PostCompact` payloads also contain the compaction summary,
   a digest of the conversation, usually written by the model, that can
   repeat anything from it, including pasted secrets.
+- On V2, `additionalContext` and `systemMessage` from background hooks are
+  sent to the model provider, and context from any hook can be stored in the
+  session. Once the plugin sees a deletion, it drops pending background
+  context from callbacks it already received for that session. If you restore
+  the same ID, messages sent before the plugin saw the deletion and output
+  from callbacks that arrive after the import can reach the restored session.
 - `trace` is opt-in. Trace records contain event, source, handler type, status,
   exit code, duration and a redacted one-line message. They do not contain
   payloads or full command text.
 - Trust-store records contain the source, label, redacted summary, timestamp
-  and fingerprint, not the full command. Trust prompts (V2) show the full
-  redacted command to the user through OpenCode's permission UI.
+  and fingerprint, not the full command. Trust prompts (V2) pass the full
+  redacted command to OpenCode's permission UI, which may not display it.
 - Redaction is best effort. Do not put secrets in hook commands.
 
 ## Known limitations

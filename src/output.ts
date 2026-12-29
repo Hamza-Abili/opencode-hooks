@@ -109,6 +109,39 @@ export function parseHookJson(text: string): RawHookOutput | undefined {
   }
 }
 
+function parseObject(text: string): Record<string, unknown> | undefined {
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    return isObject(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The object that is the whole output, or else what each line has, one at a time. */
+function* outputObjects(stdout: string): Generator<Record<string, unknown> | undefined> {
+  const whole = parseObject(stripFences(stdout));
+  if (whole !== undefined) yield whole;
+  else for (const line of stdout.split("\n")) yield parseObject(line);
+}
+
+/**
+ * What Claude gives the model from the stdout of a background hook, whatever the
+ * exit code: `systemMessage` and `additionalContext` of the JSON object that is the
+ * whole output, or else of the first line that is one. Claude does not read an object
+ * with an `async` field as a result. Decisions come too late, and plain text is not used.
+ */
+export function backgroundContext(stdout: string): string[] {
+  for (const object of outputObjects(stdout)) {
+    if (object === undefined || "async" in object) continue;
+    const output = readOutput(object);
+    return [output?.systemMessage, output?.additionalContext].filter(
+      (text): text is string => text !== undefined && text.trim().length > 0
+    );
+  }
+  return [];
+}
+
 /**
  * Claude treats exit 2 with blank stdout and a "No such file" / "can't open"
  * stderr as a missing script, not a decision, on events where exit 2 would

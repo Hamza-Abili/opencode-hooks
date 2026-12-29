@@ -1,4 +1,5 @@
 import { homedir } from "node:os";
+import { BackgroundContext } from "./background-context.ts";
 import { runHooks, runToolHooks } from "./bridge.ts";
 import { parseOptions } from "./options.ts";
 import {
@@ -49,7 +50,7 @@ interface Disposable {
 
 interface V2Context {
   readonly app?: { readonly version?: string };
-  readonly location?: { readonly directory?: string };
+  readonly location?: { readonly directory?: string; readonly workspaceID?: string };
   readonly options?: unknown;
   readonly skill?: { list(): Promise<unknown> };
   readonly mcp?: { list(): Promise<unknown> };
@@ -73,7 +74,7 @@ interface V2Context {
       fork?: unknown;
     }>;
     context?(input: { sessionID: string }): Promise<unknown>;
-    synthetic(input: { sessionID: string; text: string }): Promise<unknown>;
+    synthetic(input: { sessionID: string; text: string; resume?: boolean }): Promise<unknown>;
     interrupt(input: { sessionID: string; resume?: boolean }): Promise<unknown>;
     prompt(input: Json): Promise<unknown>;
   };
@@ -103,6 +104,7 @@ interface Tracked {
   synthetic?: string;
   /** SessionStart context for the system prompt. */
   readonly context: V2SessionContext;
+  readonly background: BackgroundContext;
 }
 
 interface PendingPermission {
@@ -269,7 +271,7 @@ export async function setup(
       status,
       read: () => readSession(sessionID),
       run: () => {
-        const run = startSession(sessionID, "compact").then(({ decision }) => {
+        const run = startSession(sessionID, created, "compact").then(({ decision }) => {
           for (const message of decision.systemMessages) host.status?.(message);
           return decision.additionalContext;
         });
@@ -277,7 +279,22 @@ export async function setup(
         return run;
       },
     });
-    const created: Tracked = { started: false, context, stopActive: false, skills: new Set() };
+    const background = new BackgroundContext({
+      isSubagent: async () => (await ctx.session.get({ sessionID })).parentID !== undefined,
+      leave: async (text) => {
+        // The session may have been deleted during the subagent lookup.
+        if (sessions.get(sessionID) !== created) return;
+        return ctx.session.synthetic({ sessionID, text: contextBlock(text), resume: false });
+      },
+      status,
+    });
+    const created: Tracked = {
+      started: false,
+      context,
+      background,
+      stopActive: false,
+      skills: new Set(),
+    };
     sessions.set(sessionID, created);
     return created;
   };
@@ -319,32 +336,34 @@ export async function setup(
   /** Claude tool payloads for one OpenCode call, with subagent fields. */
   const toolPayloads = (
     eventName: "PreToolUse" | "PostToolUse" | "PostToolUseFailure",
-    sessionID: string,
+    scope: RunScope,
     calls: readonly ClaudeToolCall[],
-    { callID, cwd }: { callID: string; cwd: string },
+    { callID, cwd, parentID }: { callID: string; cwd: string; parentID?: string },
     extra: (call: ClaudeToolCall) => Record<string, unknown> = () => ({})
   ): Record<string, unknown>[] => {
-    const current = tracked(sessionID);
-    const scope = scopeFor(sessionID);
     return calls.map((call) =>
       withAgent(
         {
           ...toolPayload(eventName, scope, cwd, call.name, call.input, callID),
           ...extra(call),
         },
-        current.parentID === undefined ? undefined : sessionID,
-        current.agent
+        parentID === undefined ? undefined : scope.sessionID,
+        scope.agent
       )
     );
   };
 
-  const scopeFor = (sessionID: string): RunScope => {
-    const current = tracked(sessionID);
+  // After a wait, use the session that received the callback, even if its ID was reused.
+  const scopeFor = (sessionID: string, current = tracked(sessionID)): RunScope => {
     return {
       sessionID,
       agent: current.agent,
       permissionMode: current.agent === "plan" ? "plan" : "default",
       activeSkills: current.skills,
+      deliverContext: (text) => {
+        // An imported session can reuse the ID while a command is running.
+        if (sessions.get(sessionID) === current) void current.background.add(text);
+      },
     };
   };
 
@@ -466,14 +485,14 @@ export async function setup(
     const contexts: string[] = [];
     if (!current.started) {
       current.started = true;
-      const started = await startSession(sessionID);
+      const started = await startSession(sessionID, current);
       for (const message of started.decision.systemMessages) host.status?.(message);
       if (started.decision.stop) {
         throw new Error(started.decision.stopReason ?? "stopped by hook");
       }
       contexts.push(...started.decision.additionalContext);
     }
-    const promptScope = scopeFor(sessionID);
+    const promptScope = scopeFor(sessionID, current);
     const promptBody = promptPayload("UserPromptSubmit", promptScope, directory, text);
     const result = await runHooks(
       runtime,
@@ -516,13 +535,13 @@ export async function setup(
     const calls = claudeToolCalls(tool, event.input, "v2", servers, { directory, home });
     const codexName = codexEnabled ? codexToolName(tool, servers) : "";
     const codexInput = codexEnabled ? codexToolInput(tool, event.input) : {};
-    const toolScope = scopeFor(sessionID);
+    const toolScope = scopeFor(sessionID, current);
     const callID = String(event.id ?? "");
     const cwd = toolCwd(tool, event.input, { directory, home, dialect: "v2" });
     const result = await runToolHooks(
       runtime,
       "PreToolUse",
-      toolPayloads("PreToolUse", sessionID, calls, { callID, cwd }),
+      toolPayloads("PreToolUse", toolScope, calls, { callID, cwd, parentID: current.parentID }),
       codexEnabled
         ? toolPayload("PreToolUse", toolScope, cwd, codexName, codexInput, callID)
         : undefined,
@@ -595,6 +614,7 @@ export async function setup(
     }
     runtime.noteActivity(sessionID);
     const tool = typeof event.tool === "string" ? event.tool : "";
+    const current = tracked(sessionID);
     // The call has already run. On V2 a rejected after hook marks it failed or fails
     // the step, so a list that cannot be read keeps OpenCode's own name instead.
     const servers =
@@ -617,16 +637,21 @@ export async function setup(
     const response = completed
       ? toolResponsePreview(content)
       : (stringField(event.error, "message") ?? "tool failed");
-    const toolScope = scopeFor(sessionID);
+    const toolScope = scopeFor(sessionID, current);
     const callID = String(event.id ?? "");
     const cwd = toolCwd(tool, event.input, { directory, home, dialect: "v2" });
     const result = await runToolHooks(
       runtime,
       { "claude-code": eventName, codex: "PostToolUse" },
-      toolPayloads(eventName, sessionID, calls, { callID, cwd }, (call) =>
-        completed
-          ? { tool_response: claudeToolResponse(call.name, call.input, content) }
-          : { tool_response: response, error: response }
+      toolPayloads(
+        eventName,
+        toolScope,
+        calls,
+        { callID, cwd, parentID: current.parentID },
+        (call) =>
+          completed
+            ? { tool_response: claudeToolResponse(call.name, call.input, content) }
+            : { tool_response: response, error: response }
       ),
       codexEnabled
         ? {
@@ -690,8 +715,8 @@ export async function setup(
 
   // SessionStart context ----------------------------------------------------
   /** Run the SessionStart hooks. After a compaction, Claude injects their context again. */
-  async function startSession(sessionID: string, source?: "compact") {
-    const scope = scopeFor(sessionID);
+  async function startSession(sessionID: string, current: Tracked, source?: "compact") {
+    const scope = scopeFor(sessionID, current);
     const start = source ?? (await startSource(sessionID));
     const payload = sessionStartPayload("SessionStart", scope, directory, start);
     return runHooks(runtime, "SessionStart", { claude: payload, codex: payload }, scope);
@@ -734,6 +759,8 @@ export async function setup(
     // never re-entered the prompt hook); a later real prompt with the same
     // text must not be mistaken for it.
     current.synthetic = undefined;
+    // A turn that began in another folder was not announced to this copy.
+    current.background.turnStarted();
     const addContext = (parts: readonly string[]) => {
       const context = parts.join("\n\n");
       if (context.length > 0 && Array.isArray(event.system)) {
@@ -743,7 +770,7 @@ export async function setup(
     if (ctx.session.context !== undefined && hasHooks("SessionStart")) {
       await current.context.follow();
     }
-    const starting = current.started ? undefined : startSession(sessionID);
+    const starting = current.started ? undefined : startSession(sessionID, current);
     if (starting !== undefined) {
       current.started = true;
       // Requests can overlap, so all wait for this run.
@@ -764,10 +791,11 @@ export async function setup(
   await register("compaction", async (event) => {
     const sessionID = typeof event.sessionID === "string" ? event.sessionID : "";
     if (sessionID.length === 0) return;
+    const current = tracked(sessionID);
     const trigger = hasHooks("PreCompact")
       ? await compactTrigger(() => readSession(sessionID), status)
       : "auto";
-    const compactScope = scopeFor(sessionID);
+    const compactScope = scopeFor(sessionID, current);
     const compactBody = compactPayload("PreCompact", compactScope, directory, trigger);
     const result = await runHooks(
       runtime,
@@ -819,7 +847,7 @@ export async function setup(
     const agent = info?.agent ?? current.agent ?? "general";
     const isChild = parentID !== undefined;
     const eventName = isChild ? "SubagentStop" : "Stop";
-    const stopScope = scopeFor(sessionID);
+    const stopScope = scopeFor(sessionID, current);
     const payload = isChild
       ? subagentPayload(eventName, stopScope, directory, sessionID, agent)
       : stopPayload(eventName, stopScope, directory, current.stopActive);
@@ -872,6 +900,9 @@ export async function setup(
           "session.compaction.ended",
           "session.compaction.failed",
           "session.execution.failed",
+          "session.execution.interrupted",
+          "session.execution.started",
+          "session.execution.succeeded",
           "session.skill.activated",
         ],
       })) {
@@ -917,11 +948,16 @@ export async function setup(
           continue;
         }
         if (event.type === "session.moved") {
-          // A move to the folder it is already in changes nothing.
-          if (object(data.location).directory === directory) continue;
-          // The other folder has its own copy of this plugin. If the session comes
-          // back, what this copy kept can be older than the last compaction.
-          tracked(sessionID).context.clear();
+          const destination = object(data.location);
+          const movedDirectory = destination.directory !== directory;
+          if (movedDirectory || destination.workspaceID !== ctx.location?.workspaceID) {
+            // Only the plugin at the destination sees the end of the turn.
+            void sessions.get(sessionID)?.background.turnEnded();
+          }
+          if (movedDirectory) {
+            // If the session comes back, the context can predate the last compaction.
+            tracked(sessionID).context.clear();
+          }
           continue;
         }
         if (event.type === "permission.asked") {
@@ -967,6 +1003,11 @@ export async function setup(
           quiet(tracked(sessionID).context.ended(event.id));
           continue;
         }
+        if (event.type === "session.execution.started") {
+          tracked(sessionID).background.turnStarted();
+          continue;
+        }
+        // The other types are the ends of a turn.
         if (event.type === "session.execution.failed") {
           const error = object(data.error);
           quiet(
@@ -977,6 +1018,7 @@ export async function setup(
             )
           );
         }
+        void sessions.get(sessionID)?.background.turnEnded();
       }
     })().catch(() => undefined);
   }
