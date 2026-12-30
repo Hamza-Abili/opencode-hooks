@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.12.1
+
+Contribution from @aaron13100 (#49). Counts synchronous `Stop`/`SubagentStop`
+`additionalContext` toward the continuation limits and drops it at the cap.
+
+- On V2, synchronous `Stop` and `SubagentStop` `additionalContext` now counts
+  toward `maxStopContinuations` in a row and the 25-per-turn limit, sharing
+  them with `decision: "block"`. At the limit both continuations are dropped
+  while `systemMessage` output and the limit notice are kept. `continue: false`
+  still stops without spending a continuation. V1 is unchanged.
+
 ## 0.12.0
 
 Contribution from @aaron13100 (#48). Opt-in `allowAsyncWake` lets eligible
