@@ -514,8 +514,40 @@ describe("HookRuntime decisions", () => {
     expect(first.decision.blocked).toBe(true);
     const second = await runtime.run("Stop", {}, scope);
     expect(second.decision.blocked).toBe(false);
-    expect(second.decision.systemMessages.join("\n")).toContain("Ignoring the Stop hook's block");
+    expect(second.decision.systemMessages.join("\n")).toContain(
+      "Ignoring the Stop hook's continuation"
+    );
   });
+
+  test.each([
+    [
+      "continue:false with block and context",
+      { continue: false, stopReason: "halt", decision: "block" },
+      "more",
+      { stop: true, stopReason: "halt" },
+    ],
+    ["empty context", {}, "", { stop: false, blocked: false, additionalContext: [] }],
+  ] as const)(
+    "a Stop with %s preserves the decision and notice at the continuation cap",
+    async (_kind, verdict, additionalContext, expected) => {
+      const output = {
+        ...verdict,
+        systemMessage: "Hook notice",
+        hookSpecificOutput: { hookEventName: "Stop", additionalContext },
+      };
+      const group = { hooks: [cmd(`printf '%s' '${JSON.stringify(output)}'`)] };
+      const { runtime } = await setup(
+        [source([{ event: "Stop", group }], { trustedByDefault: true })],
+        { maxStopContinuations: 0 }
+      );
+      const { decision } = await runtime.run(
+        "Stop",
+        {},
+        { ...scope, deliverContext: () => undefined }
+      );
+      expect(decision).toMatchObject({ ...expected, systemMessages: ["Hook notice"] });
+    }
+  );
 
   test.each([
     ["V2 Stop with wake-ups enabled", "Stop", true, true, false],
@@ -541,7 +573,7 @@ describe("HookRuntime decisions", () => {
       expect(result.decision.blocked).toBe(blocked);
       if (!blocked) {
         expect(result.decision.systemMessages).toEqual([
-          "No Stop continuation budget until a real user prompt. Ignoring the Stop hook's block to avoid a loop.",
+          "No Stop continuation budget until a real user prompt. Ignoring the Stop hook's continuation to avoid a loop.",
         ]);
       }
     }

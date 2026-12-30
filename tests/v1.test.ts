@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { readTextFile } from "../src/util.ts";
 import { server } from "../src/v1.ts";
-import { tempDir, writeJson, writeText } from "./helpers.ts";
+import { capturedErrors, tempDir, writeJson, writeText } from "./helpers.ts";
 
 async function setup(
   settings: unknown,
@@ -360,6 +360,33 @@ describe("V1 adapter", () => {
     });
     await hooks["experimental.chat.system.transform"]?.({ sessionID: "s" }, { system: [] });
     await hooks.event?.({ event: { type: "session.idle", properties: { sessionID: "s" } } });
+  });
+
+  test("V1 Stop context leaves room to report a block after a file-only prompt", async () => {
+    const { hooks, directory } = await setup(
+      { hooks: { Stop: [{ hooks: [{ type: "command", command: "cat stop-output.json" }] }] } },
+      { trust: "all", maxStopContinuations: 1 }
+    );
+    const output = join(directory, "stop-output.json");
+    const prompt = { sessionID: "s" };
+    const idle = { event: { type: "session.idle", properties: { sessionID: "s" } } };
+    const notices = await capturedErrors(async () => {
+      await hooks["chat.message"]?.(prompt, { parts: parts() });
+      await writeJson(output, { hookSpecificOutput: { additionalContext: "more" } });
+      await hooks.event?.(idle);
+      await hooks["chat.message"]?.(prompt, {
+        parts: [
+          {
+            type: "file",
+            mime: "image/png",
+            url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aIZkAAAAASUVORK5CYII=",
+          },
+        ],
+      });
+      await writeJson(output, { decision: "block", reason: "retry" });
+      await hooks.event?.(idle);
+    });
+    expect(notices).toContain("a Stop hook blocked this turn; V1 cannot continue automatically");
   });
 
   test("SubagentStop hooks run when a child session goes idle", async () => {

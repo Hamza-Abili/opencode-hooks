@@ -789,8 +789,10 @@ export class HookRuntime {
   private guardStop(event: HookEventName, scope: RunScope, decision: Decision): Decision {
     if (!isStop(event)) return decision;
     const { sessionID } = scope;
-    if (!decision.blocked) {
-      // A background hook can still continue a stop that is allowed here.
+    const continuesWithContext =
+      scope.deliverContext !== undefined && decision.additionalContext.length > 0;
+    if (decision.stop || (!decision.blocked && !continuesWithContext)) {
+      // With background wake-ups enabled, a hook can still spend the consecutive budget.
       if (!this.input.options.allowAsyncWake) this.stops.delete(sessionID);
       return decision;
     }
@@ -805,10 +807,9 @@ export class HookRuntime {
       (closedWakeBudget ? "No Stop continuation budget until a real user prompt" : undefined);
     if (limit !== undefined) {
       const limited = emptyDecision();
-      limited.additionalContext = decision.additionalContext;
       limited.systemMessages = [
         ...decision.systemMessages,
-        `${limit}. Ignoring the Stop hook's block to avoid a loop.`,
+        `${limit}. Ignoring the Stop hook's continuation to avoid a loop.`,
       ];
       return limited;
     }

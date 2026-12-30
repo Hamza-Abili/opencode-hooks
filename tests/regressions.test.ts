@@ -412,35 +412,51 @@ describe("P1-7: Stop onFailure and the per-turn loop guard", () => {
     expect(result.decision.blocked).toBe(true);
   });
 
-  test("tool activity cannot keep a blocking Stop hook looping forever", async () => {
-    const directory = await tempDir("och-stop-loop-");
-    const runtime = new HookRuntime({
-      sources: [
-        source(
-          [
-            entry("Stop", [
-              handler({
-                type: "command",
-                command: `printf '%s' '{"decision":"block","reason":"more"}'`,
-              }),
-            ]),
-          ],
-          { trustedByDefault: true }
-        ),
-      ],
-      options: options({ maxStopContinuations: 3 }, directory),
-      host: host(directory),
-    });
-    let continued = 0;
-    for (let index = 0; index < STOP_CONTINUATIONS_PER_TURN + 5; index += 1) {
-      const result = await runtime.run("Stop", {}, { sessionID: "s" });
-      if (result.decision.blocked) continued += 1;
-      runtime.noteActivity("s");
+  test.each([
+    ["block", { decision: "block", reason: "more" }, { blocked: true, additionalContext: [] }],
+    [
+      "context",
+      { hookSpecificOutput: { hookEventName: "Stop", additionalContext: "more" } },
+      { blocked: false, additionalContext: ["more"] },
+    ],
+  ] as const)(
+    "tool activity cannot keep a Stop hook continuing with %s past the per-turn cap",
+    async (_kind, output, allowed) => {
+      const directory = await tempDir("och-stop-loop-");
+      const runtime = new HookRuntime({
+        sources: [
+          source(
+            [
+              entry("Stop", [
+                handler({
+                  type: "command",
+                  command: `printf '%s' '${JSON.stringify(output)}'`,
+                }),
+              ]),
+            ],
+            { trustedByDefault: true }
+          ),
+        ],
+        options: options({ maxStopContinuations: 3 }, directory),
+        host: host(directory),
+      });
+      const scope = { sessionID: "s", deliverContext: () => undefined };
+      let continued = 0;
+      for (let index = 0; index < STOP_CONTINUATIONS_PER_TURN + 4; index += 1) {
+        const { decision } = await runtime.run("Stop", {}, scope);
+        if (decision.blocked || decision.additionalContext.length > 0) continued += 1;
+        runtime.noteActivity("s");
+      }
+      expect(continued).toBe(STOP_CONTINUATIONS_PER_TURN);
+      const { decision } = await runtime.run("Stop", {}, scope);
+      expect(decision).toMatchObject({ blocked: false, additionalContext: [] });
+      expect(decision.systemMessages.join("\n")).toContain(
+        "No Stop continuations left for this user turn"
+      );
+      runtime.noteTurn("s");
+      expect((await runtime.run("Stop", {}, scope)).decision).toMatchObject(allowed);
     }
-    expect(continued).toBe(STOP_CONTINUATIONS_PER_TURN);
-    runtime.noteTurn("s");
-    expect((await runtime.run("Stop", {}, { sessionID: "s" })).decision.blocked).toBe(true);
-  });
+  );
 });
 
 describe("P2-1 / P2-9: trust store merges, keeps corrupt files, dedupes prompts", () => {
