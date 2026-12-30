@@ -247,7 +247,7 @@ Codex matches plain tool names and `|`-separated names exactly. Other patterns u
 | `PermissionRequest` | yes | no | V2 only. Runs only for real OpenCode permission asks, never overriding a deny rule and never on automatic allows, through V2's permission `evaluate` hook. V1 declares `permission.ask` in its types, but the 1.19.5 host never triggers it, so V1 does not decide this event. `updatedInput` and `updatedPermissions` are reported and ignored. Exit code 2 is not a decision; `onFailure: "block"` denies. Prompt handlers are skipped (trace only). |
 | `PostToolUse` | yes | yes | `additionalContext` is appended to the tool result. `decision: "block"` appends the `reason` next to the original output, as in Claude; `updatedToolOutput` (and `updatedMCPToolOutput` for MCP tools) replaces the output the model sees. `tool_response` is structured for `Bash` (`stdout`, `stderr`, …), `Write`/`Edit` (`filePath`, `success`, `output`); other tools get a string preview. |
 | `PostToolUseFailure` | yes | no | V1 has no reliable failure hook. |
-| `Stop` | yes | partial | V2 continues with a synthetic message; V1 only observes. `onFailure` has no effect here, as in Claude. Continuations are capped at `maxStopContinuations` in a row (reset by tool calls) and at 25 per user turn. |
+| `Stop` | yes | partial | V2 continues with a synthetic message. V1 only observes. `onFailure` has no effect here, as in Claude. Blocking continuations are capped at `maxStopContinuations` in a row (reset by tool calls) and at 25 per user turn. With `allowAsyncWake`, wakes from `Stop` share these limits. Synchronous `additionalContext` can still continue the session. |
 | `SubagentStart` | yes | partial | V1 reports the child session; agent type may be `general`. |
 | `SubagentStop` | yes | partial | V1 maps a child idle via `session.created`/`parentID`; it can observe but not continue. |
 | `PreCompact` | yes | yes | Hook instructions are added to the compaction prompt; blocking is not honoured. On V2 `trigger` is `manual` for a compaction that was asked for (`/compact`, a compact API call, or a plugin, as the `/goal` reviewer does when its own request is too large) and `auto` when OpenCode starts one itself. A summary that V2 prepares ahead runs these hooks as `auto` at that moment, and a `/compact` that reuses it does not run them again. A summary still being prepared as a new `/compact` arrives can be reported as `manual`. V1 always reports `auto`. |
@@ -273,7 +273,7 @@ doctor lists them explicitly; they are never silently dropped.
 | `UserPromptSubmit` | yes | yes | Can add context or block. |
 | `PreToolUse` | yes | yes | Deny, allow and `updatedInput` for `Bash`/MCP; structured edit/write inputs are approximate. |
 | `PostToolUse` | yes | partial | Context and result replacement; `continue: false` replaces the result and continues. V1 `tool.execute.after` is success-only, so failed Bash calls are not covered. |
-| `Stop` | yes | partial | V2 continues with a synthetic message; V1 only observes. |
+| `Stop` | yes | partial | V2 continues with a synthetic message. V1 only observes. |
 | `SubagentStart` | partial | partial | Child-session mapping is best-effort; V2 does not inject the hook's `additionalContext`. |
 | `SubagentStop` | yes | partial | V1 observes; V2 can continue. |
 | `PreCompact` | yes | yes | Context is added to the compaction prompt; cancellation is not wired. `trigger` is set as for Claude. |
@@ -314,7 +314,7 @@ and `compact` after compaction.
 
 | Type | Claude | Codex | Notes |
 | --- | --- | --- | --- |
-| `command` | yes | yes | JSON on stdin, exit code 2, timeout, `statusMessage`. Claude also supports `args`, `shell`, `once`, `async` and `asyncRewake` (V2 can deliver their context), `onFailure` and `if`. Codex `async` runs synchronously with a warning; Codex `commandWindows` is reported and ignored, so use WSL or a POSIX shell. |
+| `command` | yes | yes | JSON on stdin, exit code 2, timeout, `statusMessage`. Claude also supports `args`, `shell`, `once`, `async` and `asyncRewake` (V2 can deliver their context and opt in to wake-ups), `onFailure` and `if`. Codex `async` runs synchronously with a warning; Codex `commandWindows` is reported and ignored, so use WSL or a POSIX shell. |
 | `http` | yes | no | Claude only: POST JSON, header env interpolation, host allowlist, no redirects. |
 | `prompt` | V2 only | no | Claude opt-in with `allowPromptHooks`; Codex parses but does not execute it. |
 | `mcp_tool` | no | no | Both report it as unsupported; it needs an MCP dispatcher the plugin API does not expose. |
@@ -351,6 +351,7 @@ registry, so use the CLI for the same report.
 | `disabledEvents` | `[]` | Events to skip entirely. |
 | `allowHttpHooks` | `true` | Disable Claude HTTP hooks. |
 | `allowPromptHooks` | `false` | Enable Claude prompt hooks (they spend model tokens). |
+| `allowAsyncWake` | `false` | Let eligible Claude `asyncRewake` hooks start a turn on V2. Each wake-up spends model tokens. |
 | `httpAllowlist` | `[]` | Allowed hostnames (supports `*`); empty allows any host. |
 | `inheritEnv` | `false` | Pass the full process environment to command hooks. |
 | `env` | `{}` | Extra environment variables. |
@@ -381,13 +382,15 @@ The plugin still applies several boundaries:
   line: if the script's contents change (for example after `git pull`), the
   approval still applies. Review referenced scripts, not just the command. The
   legacy trust filename is retained so Claude approvals survive the upgrade,
-  except those of background hooks.
+  except those of background hooks from before 0.11.0 and those of
+  `asyncRewake` hooks from 0.11.0.
 - **Trust prompts show the whole hook.** The V2 prompt message and its
   `command` metadata contain every line of the (redacted) command or prompt,
-  with its line and byte count. The terminal UI of OpenCode 2.2.1 and 2.6.7
-  does not display them, so read the hook in its settings file first. Hooks
-  longer than 8 KiB are never approved by prompt; list their fingerprint in
-  `trusted` after reviewing them.
+  with its line and byte count. For a background hook a line above the
+  command, included in the count, says what its output can do. The terminal UI
+  of OpenCode 2.2.1 and 2.6.7 does not display them, so read the hook in its
+  settings file first. Hooks longer than 8 KiB are never approved by prompt;
+  list their fingerprint in `trusted` after reviewing them.
 - **No ambient secrets.** Command hooks receive a small allowlist (`PATH`,
   `HOME`, `USER`, `LANG`, `TERM`, `TMPDIR`, locale variables) plus
   `CLAUDE_PROJECT_DIR`, `CLAUDE_PLUGIN_ROOT`, `CLAUDE_PLUGIN_DATA` and
@@ -444,12 +447,17 @@ not control.
   reach the model with your next prompt. If the plugin sees that a turn is
   running when the hook finishes, it keeps them until the turn ends. Claude
   can already give them to the model in that turn. Then, or at once in an idle
-  session, the plugin leaves them in the session with `resume: false`. The
-  message is saved with the conversation. The terminal UI of OpenCode 2.2.1
-  and 2.6.7 does not show it, but other programs that read the session can.
+  session, the plugin leaves them in the session with `resume: false`, unless
+  they are sent together with the text of an `asyncRewake` hook that starts a
+  turn (see `allowAsyncWake`). The message is saved with the conversation. The
+  terminal UI of OpenCode 2.2.1 and 2.6.7 does not show it, but other programs
+  that read the session can.
   How OpenCode handles it has limits:
   - A subagent does not get them. A message that waits in a finished subagent
     can hold back its report to the parent, so the plugin drops them.
+  - `maxOutputBytes` limits the output of each hook, but nothing limits the
+    total that waits for one session. A long turn with many background hooks
+    can add up to a long message.
   - Text from separate hooks can reach the model in a different order than
     the hooks finish.
   - A prompt that you send while a turn runs joins that turn or is queued
@@ -475,8 +483,9 @@ not control.
     message is left can also take one more request.
   - If OpenCode compacts the session on its own before it answers the next
     prompt, the model may see only what the summary kept of them.
-  - They are lost when OpenCode unloads the plugin before the turn ends, for
-    example with `/reload`.
+  - Unloading the plugin (for example with `/reload`) drops background
+    results it hasn't submitted yet, even during a session lookup. It
+    cannot recall a message already submitted to OpenCode.
   - If `/undo` cancels a queued prompt, the waiting context stays in the
     session. If `/undo` rolls back the conversation instead, OpenCode drops
     the context after the rollback point when you send your next prompt.
@@ -492,24 +501,88 @@ not control.
     runs on resume, for example after an OpenCode restart. Switching back to a
     session in the same plugin instance keeps the original `SessionStart` run.
     Claude usually skips repeated text on resume.
-- For this output the exit code of a background hook does not matter, except
-  that exit 2 of an `asyncRewake` hook only leaves a log line, where Claude
-  wakes the model. The plugin drops the context if the hook times out or
-  prints more than `maxOutputBytes` to stdout. Once the plugin sees a session
-  deletion, it drops pending background output from callbacks it has already
-  received for that session. If you import the same ID, the plugin cannot
-  tell whether a callback that arrives after the import belongs to the old
-  session. It cannot recall a message it has already sent.
-  Plain text is not used, and decisions or rewritten input come too late to
-  apply. Claude ignores `timeout` for `async` hooks, the plugin enforces it.
-  Claude replaces a text of more than 10,000 characters with a preview and the
-  path of a file, the plugin passes on the whole text.
+- The plugin ignores plain text and late decisions or rewritten input for
+  ordinary background context. It drops the context on timeout or when
+  stdout exceeds `maxOutputBytes` before decoding. If invalid UTF-8 expands
+  past the limit during decoding, a complete message before the cut can
+  still supply context.
+  Once this copy sees a deletion, it discards pending
+  output from callbacks it already received, including wake requests. After
+  an import with the same ID it cannot tell whether a callback that arrives
+  then belongs to the old session.
+  Claude ignores `timeout` for `async` hooks, the plugin enforces it. Claude
+  gives a preview and file path for text longer than 10,000 characters, while
+  the plugin passes on the whole text.
+- On V2, `allowAsyncWake: true` lets a trusted Claude `asyncRewake` hook that
+  exits with code 2 start a turn with its stderr, or its stdout if stderr is
+  blank. Otherwise exit 2 of `asyncRewake` only leaves a log line. A timeout,
+  abort, truncated or empty output, or a different exit code cannot wake the
+  model. Plain `async` hooks cannot wake it either.
+  - The last turn this copy of the plugin saw end must have completed. Text
+    that arrives during a turn waits until it ends, outside the tool results.
+    If the last ending at delivery was a failure, an interruption or a
+    departure, or this copy saw no ending, the text goes in as background
+    context.
+    If another turn starts during the session lookup, the text waits again.
+    When that newer turn completes, even text from the interrupted turn can
+    start a turn within the limits below. `UserPromptSubmit` hook text only
+    supplies background context, even on exit 2.
+  - `/compact` counts when OpenCode reports a successful execution. On 2.2.1
+    and 2.6.7 it can report success even when the compaction summary failed.
+    A background `Stop` hook can wake the model after another `Stop` hook
+    returned `continue: false`.
+  - At most 10 wake-ups per session between user prompts. With wake-ups
+    enabled, this copy must see a user prompt for the session before
+    it can wake the model or continue a top-level `Stop` with a block.
+    It cannot tell how many turns another copy already started. Even a
+    successful `/compact` before that prompt leaves the text waiting like
+    other background context. Reloading loses the counts and the new copy
+    waits for a user prompt too. If another project receives a compaction
+    event for the session, its hook text can wait as background context.
+    Seeing that event gives the other copy no wake budget.
+  - A recognised user prompt, including an image alone, resets both budgets
+    even if a hook rejects it. A prompt matching a pending synchronous
+    `Stop` continuation skips `UserPromptSubmit` and keeps both counts.
+    A primary model request, failure or interruption clears the expected
+    text. A compaction request leaves it in place, so the same rule applies
+    while OpenCode prepares a summary before the primary request.
+  - Prompts marked with `schedule`, `automation` or `sessionOrigin` keep
+    both counts. In sessions OpenCode marks for memory maintenance,
+    background text waits and the plugin ignores `Stop` blocks. If it
+    can't read the session at idle, it ignores a top-level `Stop` block
+    without spending a continuation.
+    A failed lookup at background delivery drops that batch. In ordinary
+    sessions an API prompt without an automation marker counts as a user
+    prompt.
+  - With wake-ups enabled, every reported move clears the expected text
+    and closes both budgets until a recognised user prompt. This includes
+    moves within the same directory. OpenCode can report the same location
+    for a move from elsewhere. A delayed hook at the source cannot wake
+    the model when the destination finishes the turn.
+  - A wake-up from `Stop` also uses `maxStopContinuations` and the limit of 25
+    continuations per user turn. The next `Stop` in this copy of the plugin
+    takes `stop_hook_active: true` when it starts, unless a recognised user
+    prompt cleared it first. An interrupted callback that finishes later
+    cannot clear a newer wake's flag. After a move the destination can see
+    `false` even though a Stop hook started the turn. A tool call resets the
+    consecutive count. A failed Stop wake still spends an attempt and
+    leaves the flag set unless a recognised user prompt resets it. A stop
+    that hooks allow can still be followed by a background wake-up, so it
+    leaves the count in place while the option is on.
+    A synchronous `Stop` can still continue the session with
+    `additionalContext` outside these counts, even after departure or
+    when the plugin ignores a block from that same hook at the limit.
+    Text over a wake limit waits like other background context. A different
+    hook can still wake the model with that text.
 - The output of background hooks is not used on V1. Use a synchronous hook when
   the result must affect the turn.
-- After an upgrade from 0.10.0 or earlier, background hooks need a new approval
-  (V1 and V2). Hooks trusted by their source (user and managed ones by default,
+- `asyncRewake` hooks approved in 0.11.0 or earlier need a new approval (V1
+  and V2), because approving one now also covers starting a turn with
+  `allowAsyncWake`. `async` hooks need one after an upgrade from 0.10.0 or
+  earlier. Hooks trusted by their source (user and managed ones by default,
   source IDs in `trusted`, or `trust: "all"`) do not, so on V2 their context
-  starts to reach the model without a prompt.
+  can reach the model without a prompt, and their `asyncRewake` hooks can
+  start turns once `allowAsyncWake` is on.
 - V1 cannot continue a Stop/SubagentStop hook or prompt for trust; see the
   matrices above.
 - `if` rules: Bash rules split commands on `&&`, `||`, `;`, `|`, `&` and

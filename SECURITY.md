@@ -39,15 +39,18 @@ A fingerprint covers the source path, event, matcher, command, arguments,
 shell, URL, headers, prompt, model, `if` rule, `onFailure` and whether the hook
 runs in the background, as `async` or as `asyncRewake`.
 Editing any of them changes the fingerprint and requires a new approval.
-Background hooks approved in 0.10.0 or earlier need a new approval, because
-their output can now reach the model. This also applies to fingerprints listed
-in `trusted`, on V1 too. The text of the trust prompt and the doctor's list of
-untrusted hooks mark them, but the terminal UI of OpenCode 2.2.1 and 2.6.7
-does not display that text. Hooks trusted by their source get this without a
-new approval: user and managed ones by default, source IDs in `trusted`, and
-`trust: "all"`. The plugin leaves the text with `resume: false`. OpenCode
-can send it to the model if the terminal resumes waiting input during an
-interrupt.
+`asyncRewake` hooks approved in 0.11.0 or earlier need a new approval, because
+approving one now also covers starting paid turns with `allowAsyncWake`, and a
+repository's own `opencode.json` can turn that option on. `async` hooks
+approved in 0.10.0 or earlier need one because their output can now reach the
+model. This also applies to fingerprints listed in `trusted`, on V1 too. The
+text of the trust prompt and the doctor's list of untrusted hooks mark them,
+but the terminal UI of OpenCode 2.2.1 and 2.6.7 does not display that text.
+Hooks trusted by their source get this without a new approval: user and
+managed ones by default, source IDs in `trusted`, and `trust: "all"`. This
+includes the ability to wake the model when you enable `allowAsyncWake`. For
+text left with `resume: false`, OpenCode can still send it to the model if the
+terminal resumes waiting input during an interrupt.
 The fingerprint hashes the command **text**, not the files it executes: a
 hook that runs `${CLAUDE_PROJECT_DIR}/.claude/hooks/check.sh` keeps its
 approval when `check.sh` changes. Review the scripts a hook runs, and do not
@@ -100,7 +103,27 @@ user can read.
   `maxOutputBytes` cap; oversized HTTP responses are cancelled early.
 - HTTP hooks disable redirects and can be limited with `httpAllowlist`.
 - HTTP header interpolation only reads variables listed in `allowedEnvVars`.
-- Stop-hook continuations are capped (`maxStopContinuations`, default 3).
+- Blocking Stop hooks have a consecutive limit (`maxStopContinuations`,
+  default 3). On V2, `allowAsyncWake` is off by default. When on, a trusted
+  `asyncRewake` hook can start a paid turn on exit 2 after a completed turn.
+  The limit is 10 wake-ups per session between user prompts. Stop wake-ups
+  share the consecutive limit and the 25 per user turn with blocking Stop
+  hooks. A synchronous Stop can still continue with `additionalContext`
+  even if its block was capped. With wake-ups enabled, each copy needs a
+  recognised user prompt for the session to open both budgets. Until then
+  it cannot wake the model or continue a top-level Stop with a block.
+  Every reported move closes both budgets. A user prompt resets them.
+  An API prompt without an automation marker can reset them too. In a
+  session marked for memory maintenance, background text waits and the
+  plugin ignores a Stop block. If the session lookup fails, the plugin
+  drops the batch at background delivery or ignores the top-level Stop
+  block at idle. Synchronous additional context can still continue the
+  session.
+  On a shared OpenCode server another project can see a compaction event
+  and leave hook output as context for the session.
+  If the next prompt matches a pending synchronous Stop continuation, the
+  plugin skips UserPromptSubmit hooks and keeps both counts even if the user
+  typed it. Reloading loses the counts and requires a new user prompt.
 - Command-hook stdout is parsed as JSON when valid. Invalid JSON on exit 0 is
   treated as plain text, matching Claude Code; HTTP and prompt hooks reject
   invalid JSON instead. A malformed deny decision is therefore non-blocking,
@@ -134,10 +157,14 @@ user can read.
   repeat anything from it, including pasted secrets.
 - On V2, `additionalContext` and `systemMessage` from background hooks are
   sent to the model provider, and context from any hook can be stored in the
+  session. `maxOutputBytes` limits each hook, not the total that waits for a
   session. Once the plugin sees a deletion, it drops pending background
   context from callbacks it already received for that session. If you restore
   the same ID, messages sent before the plugin saw the deletion and output
   from callbacks that arrive after the import can reach the restored session.
+  Eligible `asyncRewake` exit-2 output uses stderr or, if blank, stdout.
+  The plugin can save it in the session and send it to the model. The raw
+  output does not go into the plugin log.
 - `trace` is opt-in. Trace records contain event, source, handler type, status,
   exit code, duration and a redacted one-line message. They do not contain
   payloads or full command text.

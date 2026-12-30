@@ -99,19 +99,31 @@ export async function lines(directory: string, log = "log.jsonl") {
     .map((line) => JSON.parse(line) as Record<string, unknown>);
 }
 
+/** Collect V2 status lines as they arrive. */
+export function captureErrors() {
+  const original = console.error;
+  const seen: string[] = [];
+  console.error = (...args: unknown[]) => void seen.push(args.join(" "));
+  return {
+    seen,
+    read: () => seen.join("\n"),
+    restore: () => {
+      console.error = original;
+    },
+  };
+}
+
 /** What `run` printed with `console.error`, which is how V2 reports a status line. */
 export async function capturedErrors(
   run: (seen: readonly string[]) => Promise<void>
 ): Promise<string> {
-  const original = console.error;
-  const seen: string[] = [];
-  console.error = (...args: unknown[]) => void seen.push(args.join(" "));
+  const capture = captureErrors();
   try {
-    await run(seen);
+    await run(capture.seen);
+    return capture.read();
   } finally {
-    console.error = original;
+    capture.restore();
   }
-  return seen.join("\n");
 }
 
 export const BASE_PAYLOAD = {

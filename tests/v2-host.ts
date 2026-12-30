@@ -18,9 +18,49 @@ interface Fake {
   disposed: number;
 }
 
-type HostEvent = { type: string; data: Record<string, unknown> };
+type HostEvent = {
+  type: string;
+  data: Record<string, unknown>;
+  location?: { directory: string; workspaceID?: string };
+};
 /** A list, or a stream that a test feeds while the plugin runs. */
 type HostEvents = Iterable<HostEvent> | AsyncIterable<HostEvent>;
+
+/** Wait until something happened, for at most a few seconds. */
+export async function until(check: () => boolean): Promise<void> {
+  for (let i = 0; i < 500 && !check(); i += 1) await Bun.sleep(5);
+  if (!check()) throw new Error(`not reached: ${check}`);
+}
+
+/** An event stream the test feeds. `emit` returns once the plugin took the event. */
+export function eventStream() {
+  const queue: HostEvent[] = [];
+  let wake = () => {};
+  let taken = 0;
+  let sent = 0;
+  async function* events() {
+    for (;;) {
+      for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
+        yield next;
+        taken += 1;
+      }
+      await new Promise<void>((resolve) => {
+        wake = resolve;
+      });
+    }
+  }
+  const emit = async (
+    type: string,
+    data: Record<string, unknown>,
+    location?: HostEvent["location"]
+  ) => {
+    queue.push({ type, data, location });
+    sent += 1;
+    wake();
+    await until(() => taken === sent);
+  };
+  return { events: events(), emit };
+}
 
 function fakeContext(events: HostEvents = []): Fake {
   const hooks = new Map<string, Callback>();

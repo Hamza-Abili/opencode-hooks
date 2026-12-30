@@ -178,6 +178,19 @@ async function mapLimit<T, R>(
  */
 export const STOP_CONTINUATIONS_PER_TURN = 25;
 
+/** Most turns that `asyncRewake` hooks of any event may start between two user prompts. */
+export const WAKES_PER_TURN = 10;
+
+function isStop(event: HookEventName): boolean {
+  return event === "Stop" || event === "SubagentStop";
+}
+
+/** Whether a finished background hook wants the model to look at its output now. */
+function asksToWake(handler: HookHandler, result: ExecResult): boolean {
+  const rewake = handler.type === "command" && handler.asyncRewake === true;
+  return rewake && result.exitCode === 2 && !result.timedOut && result.error === undefined;
+}
+
 export class HookRuntime {
   private readonly trust: TrustManager;
   private readonly dialects: Set<DialectID>;
@@ -186,6 +199,8 @@ export class HookRuntime {
   private readonly onceRunning = new Set<string>();
   private readonly stops = new Map<string, number>();
   private readonly turnStops = new Map<string, number>();
+  /** An entry is opened by a real user prompt. A missing entry cannot spend wake-ups. */
+  private readonly turnWakes = new Map<string, number>();
   private readonly lifetime = new AbortController();
   private readonly warnings: string[];
   private readonly unsupportedEvents: string[];
@@ -229,16 +244,29 @@ export class HookRuntime {
     this.stops.delete(sessionID);
   }
 
-  /** A real user prompt starts a new turn: reset both Stop counters. */
-  noteTurn(sessionID: string): void {
+  /**
+   * With wake-ups enabled, only a real user prompt starts a fresh budget.
+   * Returns whether the counters were reset.
+   */
+  noteTurn(sessionID: string, { typed = true } = {}): boolean {
+    if (!typed && this.input.options.allowAsyncWake) return false;
     this.stops.delete(sessionID);
     this.turnStops.delete(sessionID);
+    if (this.input.options.allowAsyncWake) this.turnWakes.set(sessionID, 0);
+    return true;
   }
 
-  /** Forget per-session state (Stop counters and skill `once` markers). */
+  /** After a move, this runtime may only have counted part of the current turn. */
+  exhaustWakeBudget(sessionID: string): void {
+    this.turnWakes.delete(sessionID);
+    this.turnStops.set(sessionID, STOP_CONTINUATIONS_PER_TURN);
+  }
+
+  /** Forget per-session state (counters and skill `once` markers). */
   forgetSession(sessionID: string): void {
     this.stops.delete(sessionID);
     this.turnStops.delete(sessionID);
+    this.turnWakes.delete(sessionID);
     const prefix = `${sessionID}\u0000`;
     for (const keys of [this.once, this.onceRunning]) {
       for (const key of keys) if (key.startsWith(prefix)) keys.delete(key);
@@ -381,12 +409,52 @@ export class HookRuntime {
     }
   }
 
+  /** Exit 2 of an `asyncRewake` hook. Raw output is never logged. */
+  private wake(
+    { source }: Execution,
+    result: ExecResult,
+    event: HookEventName,
+    { deliverContext }: RunScope
+  ): void {
+    const { status } = this.input.host;
+    const text = result.stderr.trim() || result.stdout.trim();
+    let problem: string | undefined;
+    if (deliverContext === undefined) problem = "it cannot wake the model";
+    else if (!this.input.options.allowAsyncWake)
+      problem = "it cannot wake the model without allowAsyncWake";
+    else if (result.truncated) problem = "its output was truncated at maxOutputBytes";
+    else if (text.length === 0) problem = "it printed no output for the model";
+    if (problem === undefined) {
+      const wake = event === "UserPromptSubmit" ? undefined : event;
+      deliverContext?.(text, wake);
+    } else status?.(`asyncRewake hook ${source.label} finished with exit=2, but ${problem}`);
+  }
+
+  /**
+   * Count a turn that `asyncRewake` hooks of these events are about to start.
+   * Returns the events that may start it, none when a limit is reached. The
+   * limits of Stop hooks hold back only Stop and SubagentStop, and only a turn
+   * that one of these may start counts as a continuation.
+   */
+  countWake(sessionID: string, events: readonly HookEventName[]): readonly HookEventName[] {
+    const wakes = this.turnWakes.get(sessionID) ?? WAKES_PER_TURN;
+    const stopAllowed = this.stopLimit(sessionID) === undefined;
+    const allowed =
+      wakes < WAKES_PER_TURN ? events.filter((event) => stopAllowed || !isStop(event)) : [];
+    if (allowed.length === 0) {
+      this.input.host.status?.("asyncRewake hooks reached a continuation limit.");
+      return allowed;
+    }
+    this.turnWakes.set(sessionID, wakes + 1);
+    if (allowed.some(isStop)) this.countStop(sessionID);
+    return allowed;
+  }
+
   /** Pass on what a finished background hook has for the model. */
-  private deliverContext({ handler, source }: Execution, result: ExecResult, scope: RunScope) {
+  private deliverContext({ source }: Execution, result: ExecResult, scope: RunScope) {
     if (scope.deliverContext === undefined) return;
     // `error` is set when the hook was stopped or never started.
     if (result.timedOut || result.error !== undefined) return;
-    if (handler.type === "command" && handler.asyncRewake === true && result.exitCode === 2) return;
     if (result.stdoutTruncated) {
       this.input.host.status?.(
         `async hook ${source.label} printed more than maxOutputBytes to stdout, its output is not used`
@@ -486,12 +554,11 @@ export class HookRuntime {
             // A session forgotten meanwhile has no running mark left and gets no new one.
             const succeeded = result.exitCode === 0 && !result.timedOut;
             if (succeeded && this.onceRunning.has(key)) this.once.add(key);
-            if (handler.asyncRewake === true && result.exitCode === 2 && !result.timedOut) {
-              // Claude would wake the model with the hook's output. Raw output is never logged.
-              this.input.host.status?.(
-                `asyncRewake hook ${execution.source.label} finished with exit=2, but it cannot wake the model`
-              );
-            } else if (result.exitCode !== 0 || result.timedOut) {
+            if (asksToWake(handler, result)) {
+              this.wake(execution, result, event, scope);
+              return;
+            }
+            if (result.exitCode !== 0 || result.timedOut) {
               this.input.host.status?.(
                 `async hook ${execution.source.label} failed (exit=${result.exitCode}, timeout=${result.timedOut})`
               );
@@ -649,7 +716,7 @@ export class HookRuntime {
   ): Promise<RunResult> {
     const started = this.input.host.now?.() ?? Date.now();
     const result = await this.runOne(event, payload, scope, "claude-code", signal);
-    const decision = this.guardStop(event, scope.sessionID, result.decision);
+    const decision = this.guardStop(event, scope, result.decision);
     void this.trace(event, scope, result.results, decision, started);
     return { ...result, decision };
   }
@@ -693,7 +760,7 @@ export class HookRuntime {
     );
     const event = runs[0]?.event ?? "SessionStart";
     const results = runs.flatMap((result) => result.results);
-    const decision = this.guardStop(event, scope.sessionID, mergeRunDecisions(runs));
+    const decision = this.guardStop(event, scope, mergeRunDecisions(runs));
     void this.trace(event, scope, results, decision, started);
     return {
       event,
@@ -703,28 +770,49 @@ export class HookRuntime {
     };
   }
 
-  private guardStop(event: HookEventName, sessionID: string, decision: Decision): Decision {
-    if (event !== "Stop" && event !== "SubagentStop") return decision;
+  /** Why Stop hooks may not continue the session again, if a cap is reached. */
+  private stopLimit(sessionID: string): string | undefined {
     const count = this.stops.get(sessionID) ?? 0;
+    if (count >= this.input.options.maxStopContinuations) {
+      return "No consecutive Stop continuations left";
+    }
     const turn = this.turnStops.get(sessionID) ?? 0;
+    if (turn < STOP_CONTINUATIONS_PER_TURN) return undefined;
+    return "No Stop continuations left for this user turn";
+  }
+
+  private countStop(sessionID: string): void {
+    this.stops.set(sessionID, (this.stops.get(sessionID) ?? 0) + 1);
+    this.turnStops.set(sessionID, (this.turnStops.get(sessionID) ?? 0) + 1);
+  }
+
+  private guardStop(event: HookEventName, scope: RunScope, decision: Decision): Decision {
+    if (!isStop(event)) return decision;
+    const { sessionID } = scope;
     if (!decision.blocked) {
-      this.stops.delete(sessionID);
+      // A background hook can still continue a stop that is allowed here.
+      if (!this.input.options.allowAsyncWake) this.stops.delete(sessionID);
       return decision;
     }
-    const consecutive = count >= this.input.options.maxStopContinuations;
-    if (consecutive || turn >= STOP_CONTINUATIONS_PER_TURN) {
+    const closedWakeBudget =
+      event === "Stop" &&
+      this.input.options.allowAsyncWake &&
+      scope.deliverContext !== undefined &&
+      !this.turnWakes.has(sessionID);
+    const limit =
+      scope.ignoreStopBlock ??
+      this.stopLimit(sessionID) ??
+      (closedWakeBudget ? "No Stop continuation budget until a real user prompt" : undefined);
+    if (limit !== undefined) {
       const limited = emptyDecision();
       limited.additionalContext = decision.additionalContext;
       limited.systemMessages = [
         ...decision.systemMessages,
-        consecutive
-          ? `Stop hook blocked ${count} times; allowing the session to stop to avoid a loop.`
-          : `Stop hooks continued this turn ${turn} times; allowing the session to stop to avoid a loop.`,
+        `${limit}. Ignoring the Stop hook's block to avoid a loop.`,
       ];
       return limited;
     }
-    this.stops.set(sessionID, count + 1);
-    this.turnStops.set(sessionID, turn + 1);
+    this.countStop(sessionID);
     return decision;
   }
 
@@ -773,7 +861,9 @@ export class HookRuntime {
           }
           if (this.trust.state(source, handler, entry.event, entry.group.matcher) !== "trusted") {
             const fingerprint = hookFingerprint(source, handler, entry.event, entry.group.matcher);
-            pendingTrust.push(`${fingerprint} ${source.label}: ${hookSummary(handler)}`);
+            pendingTrust.push(
+              `${fingerprint} ${source.label}: ${hookSummary(handler, entry.event)}`
+            );
           }
         }
       }

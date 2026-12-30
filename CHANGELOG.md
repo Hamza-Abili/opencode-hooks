@@ -1,5 +1,36 @@
 # Changelog
 
+## Unreleased
+
+- On V2, `allowAsyncWake` (off by default) lets an `asyncRewake` hook that
+  exits with code 2 start a turn after a completed turn (#44). The model sees
+  stderr, or stdout when stderr is blank. `UserPromptSubmit` output waits like
+  other background context. Up to 10 wake-ups per session between user prompts,
+  including image-only prompts. `Stop` wake-ups also use the existing
+  Stop limits.
+- With `allowAsyncWake`, a stop that hooks allow keeps the consecutive Stop
+  count. Tool calls and recognised user prompts reset it. Text matching a
+  pending synchronous Stop continuation still counts as that continuation.
+  Each copy needs a user prompt for the session before it can wake the
+  model or continue a top-level Stop with a block. This also applies after
+  a reload or any reported move, even within the same directory. The Stop
+  flag stays at the source. In sessions marked for memory maintenance,
+  background output waits and the plugin ignores Stop blocks. If it
+  cannot read the session at idle it ignores a top-level Stop block.
+- The line that marks a background hook in the trust prompt now counts toward
+  the line and byte count in the prompt and the 8 KiB limit.
+
+Behaviour changes:
+
+- `asyncRewake` hooks approved in 0.11.0 or earlier need a new approval, on V1
+  and V2, whether or not you use `allowAsyncWake`. Their fingerprint changed
+  because approving one now also covers starting a turn. Replace their
+  fingerprints in `trusted` too. Approvals of `async` hooks from 0.11.0 and of
+  synchronous hooks stay valid.
+- `asyncRewake` hooks trusted by their source need no new approval: user and
+  managed ones by default, source IDs in `trusted`, and `trust: "all"`. They
+  can start turns once `allowAsyncWake` is on.
+
 ## 0.11.0
 
 Contribution from @aaron13100 (#47). On OpenCode 2, background Claude hooks

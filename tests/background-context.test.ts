@@ -6,15 +6,10 @@ import { BackgroundContext } from "../src/background-context.ts";
 import { HookRuntime } from "../src/runtime.ts";
 import { emptyDecision } from "../src/types.ts";
 import { capturedErrors, handler, host, options, source, tempDir } from "./helpers.ts";
-import { setupContext } from "./v2-host.ts";
+import { eventStream, setupContext, until } from "./v2-host.ts";
 
 type Json = Record<string, unknown>;
 const block = (text: string) => `<claude-hooks-context>\n${text}\n</claude-hooks-context>`;
-
-async function until(check: () => boolean): Promise<void> {
-  for (let i = 0; i < 500 && !check(); i += 1) await Bun.sleep(5);
-  if (!check()) throw new Error(`not reached: ${check}`);
-}
 
 describe("background hook output", () => {
   /** Run one PreToolUse hook on a host that takes background context. */
@@ -121,32 +116,6 @@ describe("background hook output", () => {
     expect(delivered).toEqual([]);
   });
 });
-
-/** An event stream the test feeds. `emit` returns once the plugin took the event. */
-function eventStream() {
-  const queue: Array<{ type: string; data: Json }> = [];
-  let wake = () => {};
-  let taken = 0;
-  let sent = 0;
-  async function* events() {
-    for (;;) {
-      for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
-        yield next;
-        taken += 1;
-      }
-      await new Promise<void>((resolve) => {
-        wake = resolve;
-      });
-    }
-  }
-  const emit = async (type: string, data: Json) => {
-    queue.push({ type, data });
-    sent += 1;
-    wake();
-    await until(() => taken === sent);
-  };
-  return { events: events(), emit };
-}
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -272,7 +241,7 @@ describe("background hook context on OpenCode 2", () => {
   test.each([undefined, "ws_a"])(
     "a session that moves to another workspace from %s takes the context with it",
     async (workspaceID) => {
-      // OpenCode sends the end of the turn to the copy of that workspace only.
+      // The end of the turn may never reach this copy, so the move has to release the text.
       const { fake, directory, prompt, request, emit, finish } = await start("late");
       (fake.ctx.location as Json).workspaceID = workspaceID;
       await prompt("ses");
@@ -398,26 +367,33 @@ describe("background hook context on OpenCode 2", () => {
       finishLookup = resolve;
     });
     let lookups = 0;
+    let wakes = 0;
     const messages: string[] = [];
     const context = new BackgroundContext({
-      isSubagent: async () => {
+      recipient: async () => {
         lookups += 1;
         await lookup;
-        return true;
+        return "subagent";
       },
+      isCurrent: () => true,
       leave: async (text) => {
         messages.push(text);
+      },
+      countWake: () => {
+        wakes += 1;
+        return true;
       },
       status: () => {},
     });
 
-    const delivery = context.add("late");
+    const delivery = context.add({ text: "late", wake: "Stop" });
     context.turnStarted();
     finishLookup();
     await delivery;
-    await context.turnEnded();
+    await context.turnEnded(true);
     expect(messages).toEqual([]);
     expect(lookups).toBe(1);
+    expect(wakes).toBe(0);
   });
 
   test("a refused message does not take the output of another hook with it", async () => {
