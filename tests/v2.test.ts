@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { readTextFile } from "../src/util.ts";
-import { tempDir } from "./helpers.ts";
+import { capturedErrors, tempDir, writeJson } from "./helpers.ts";
 import { setupContext } from "./v2-host.ts";
 
 const deny = 'printf \'%s\' \'{"permissionDecision":"deny","permissionDecisionReason":"no"}\'';
@@ -893,25 +893,70 @@ describe("V2 adapter", () => {
     expect(fake.synthetic).toHaveLength(0);
   });
 
-  test("Stop additionalContext continues with feedback", async () => {
-    const { fake } = await setupContext({
-      hooks: {
-        Stop: [
-          {
-            hooks: [
-              {
-                type: "command",
-                command: 'printf \'%s\' \'{"hookSpecificOutput":{"additionalContext":"more"}}\'',
-              },
-            ],
-          },
-        ],
-      },
+  test.each([
+    ["Stop", "context only", "root", {}, "more"],
+    ["SubagentStop", "context only", "child-1", {}, "more"],
+    [
+      "SubagentStop",
+      "block and context",
+      "child-1",
+      { decision: "block", reason: "retry" },
+      "retry",
+    ],
+  ] as const)(
+    "%s schedules only three consecutive continuations with %s",
+    async (hookEventName, _kind, sessionID, verdict, text) => {
+      const output = {
+        ...verdict,
+        systemMessage: "Hook notice",
+        hookSpecificOutput: { hookEventName, additionalContext: "more" },
+      };
+      const { fake, dispose } = await setupContext({
+        hooks: {
+          [hookEventName]: [
+            { hooks: [{ type: "command", command: `printf '%s' '${JSON.stringify(output)}'` }] },
+          ],
+        },
+      });
+      try {
+        const notices = await capturedErrors(async () => {
+          for (let attempt = 0; attempt < 4; attempt += 1) {
+            await fake.hooks.get("context")?.({ sessionID, system: [] });
+            await fake.hooks.get("experimental.idle")?.({ sessionID, background: [] });
+          }
+        });
+        expect(fake.synthetic).toEqual(Array(3).fill({ sessionID, text }));
+        expect(notices.match(/Hook notice/g)).toHaveLength(4);
+        expect(notices).toContain("No consecutive Stop continuations left");
+      } finally {
+        await dispose();
+      }
+    }
+  );
+
+  test("alternating V2 Stop context and blocks use the same consecutive budget", async () => {
+    const { fake, directory, dispose } = await setupContext({
+      hooks: { Stop: [{ hooks: [{ type: "command", command: "cat stop-output.json" }] }] },
     });
-    await fake.hooks.get("context")?.({ sessionID: "root", system: [] });
-    await fake.hooks.get("experimental.idle")?.({ sessionID: "root", background: [] });
-    expect(fake.synthetic).toHaveLength(1);
-    expect(fake.synthetic[0]?.text).toBe("more");
+    const output = join(directory, "stop-output.json");
+    const sessionID = "root";
+    const context = { hookSpecificOutput: { additionalContext: "more" } };
+    const block = { decision: "block", reason: "retry" };
+    try {
+      const notices = await capturedErrors(async () => {
+        for (const verdict of [context, block, context, block]) {
+          await writeJson(output, verdict);
+          await fake.hooks.get("context")?.({ sessionID, system: [] });
+          await fake.hooks.get("experimental.idle")?.({ sessionID, background: [] });
+        }
+      });
+      expect(fake.synthetic).toEqual(
+        ["more", "retry", "more"].map((text) => ({ sessionID, text }))
+      );
+      expect(notices).toContain("No consecutive Stop continuations left");
+    } finally {
+      await dispose();
+    }
   });
 
   test("continue:false denies a tool call", async () => {

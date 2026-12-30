@@ -103,22 +103,22 @@ user can read.
   `maxOutputBytes` cap; oversized HTTP responses are cancelled early.
 - HTTP hooks disable redirects and can be limited with `httpAllowlist`.
 - HTTP header interpolation only reads variables listed in `allowedEnvVars`.
-- Blocking Stop hooks have a consecutive limit (`maxStopContinuations`,
-  default 3). On V2, `allowAsyncWake` is off by default. When on, a trusted
+- On V2, each session allows up to `maxStopContinuations` (default 3)
+  consecutive `Stop` or `SubagentStop` continuations and up to 25 per user
+  turn. Tool calls reset the consecutive count. Blocks and synchronous
+  `additionalContext` share both limits. Once either limit is reached, the
+  plugin reports it and discards both forms of synchronous continuation.
+- On V2, `allowAsyncWake` is off by default. When on, a trusted
   `asyncRewake` hook can start a paid turn on exit 2 after a completed turn.
-  The limit is 10 wake-ups per session between user prompts. Stop wake-ups
-  share the consecutive limit and the 25 per user turn with blocking Stop
-  hooks. A synchronous Stop can still continue with `additionalContext`
-  even if its block was capped. With wake-ups enabled, each copy needs a
-  recognised user prompt for the session to open both budgets. Until then
-  it cannot wake the model or continue a top-level Stop with a block.
-  Every reported move closes both budgets. A user prompt resets them.
-  An API prompt without an automation marker can reset them too. In a
-  session marked for memory maintenance, background text waits and the
-  plugin ignores a Stop block. If the session lookup fails, the plugin
-  drops the batch at background delivery or ignores the top-level Stop
-  block at idle. Synchronous additional context can still continue the
-  session.
+  The limit is 10 wake-ups per session between user prompts. `Stop` wake-ups
+  also use the `Stop` continuation limits. Each copy needs a recognised
+  user prompt for the session to open both budgets for wake-ups and
+  synchronous top-level `Stop` continuations. Every reported move closes
+  both budgets. A user prompt reopens them, including an API prompt without
+  an automation marker. In sessions marked for memory maintenance,
+  background text waits and the plugin skips `Stop` continuations. A
+  failed session lookup drops the batch at background delivery or skips
+  the top-level `Stop` continuation at idle.
   On a shared OpenCode server another project can see a compaction event
   and leave hook output as context for the session.
   If the next prompt matches a pending synchronous Stop continuation, the

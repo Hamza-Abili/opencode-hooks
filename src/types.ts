@@ -264,7 +264,7 @@ export interface RunScope {
   /** Leave context for this session. With a wake event it may start a turn. Omitted on V1. */
   readonly deliverContext?: (text: string, wake?: HookEventName) => void;
   readonly sessionID: string;
-  /** Why this Stop callback cannot continue the session with a block. */
+  /** Why this Stop callback cannot continue the session. */
   readonly ignoreStopBlock?: string;
   readonly agent?: string;
   readonly permissionMode?: string;

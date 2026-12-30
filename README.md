@@ -247,9 +247,9 @@ Codex matches plain tool names and `|`-separated names exactly. Other patterns u
 | `PermissionRequest` | yes | no | V2 only. Runs only for real OpenCode permission asks, never overriding a deny rule and never on automatic allows, through V2's permission `evaluate` hook. V1 declares `permission.ask` in its types, but the 1.19.5 host never triggers it, so V1 does not decide this event. `updatedInput` and `updatedPermissions` are reported and ignored. Exit code 2 is not a decision; `onFailure: "block"` denies. Prompt handlers are skipped (trace only). |
 | `PostToolUse` | yes | yes | `additionalContext` is appended to the tool result. `decision: "block"` appends the `reason` next to the original output, as in Claude; `updatedToolOutput` (and `updatedMCPToolOutput` for MCP tools) replaces the output the model sees. `tool_response` is structured for `Bash` (`stdout`, `stderr`, …), `Write`/`Edit` (`filePath`, `success`, `output`); other tools get a string preview. |
 | `PostToolUseFailure` | yes | no | V1 has no reliable failure hook. |
-| `Stop` | yes | partial | V2 continues with a synthetic message. V1 only observes. `onFailure` has no effect here, as in Claude. Blocking continuations are capped at `maxStopContinuations` in a row (reset by tool calls) and at 25 per user turn. With `allowAsyncWake`, wakes from `Stop` share these limits. Synchronous `additionalContext` can still continue the session. |
+| `Stop` | yes | partial | V2 continues with a synthetic message. V1 only observes. `onFailure` has no effect here, as in Claude. Blocks and synchronous `additionalContext` both count toward `maxStopContinuations` in a row (reset by tool calls) and 25 per user turn. With `allowAsyncWake`, wakes from `Stop` share these limits. Once either limit is reached, the plugin reports it and skips the continuation. |
 | `SubagentStart` | yes | partial | V1 reports the child session; agent type may be `general`. |
-| `SubagentStop` | yes | partial | V1 maps a child idle via `session.created`/`parentID`; it can observe but not continue. |
+| `SubagentStop` | yes | partial | V2 applies the same continuation limits as `Stop` for the child session. V1 observes child idle via `session.created`/`parentID`. |
 | `PreCompact` | yes | yes | Hook instructions are added to the compaction prompt; blocking is not honoured. On V2 `trigger` is `manual` for a compaction that was asked for (`/compact`, a compact API call, or a plugin, as the `/goal` reviewer does when its own request is too large) and `auto` when OpenCode starts one itself. A summary that V2 prepares ahead runs these hooks as `auto` at that moment, and a `/compact` that reuses it does not run them again. A summary still being prepared as a new `/compact` arrives can be reported as `manual`. V1 always reports `auto`. |
 | `PostCompact` | yes | yes | Observational. On V2 `trigger` is OpenCode's own reason and `compact_summary` holds the summary, which is empty when the provider compacts natively. V1 reports `auto` and no summary. |
 | `SessionEnd` | yes | yes | Fired on session deletion, not on process exit. |
@@ -533,7 +533,7 @@ not control.
     returned `continue: false`.
   - At most 10 wake-ups per session between user prompts. With wake-ups
     enabled, this copy must see a user prompt for the session before
-    it can wake the model or continue a top-level `Stop` with a block.
+    it can wake the model or continue a top-level `Stop`.
     It cannot tell how many turns another copy already started. Even a
     successful `/compact` before that prompt leaves the text waiting like
     other background context. Reloading loses the counts and the new copy
@@ -548,9 +548,9 @@ not control.
     while OpenCode prepares a summary before the primary request.
   - Prompts marked with `schedule`, `automation` or `sessionOrigin` keep
     both counts. In sessions OpenCode marks for memory maintenance,
-    background text waits and the plugin ignores `Stop` blocks. If it
-    can't read the session at idle, it ignores a top-level `Stop` block
-    without spending a continuation.
+    background text waits and the plugin skips `Stop` continuations. A
+    failed session lookup at idle skips the top-level `Stop` continuation
+    without spending one.
     A failed lookup at background delivery drops that batch. In ordinary
     sessions an API prompt without an automation marker counts as a user
     prompt.
@@ -569,9 +569,7 @@ not control.
     leaves the flag set unless a recognised user prompt resets it. A stop
     that hooks allow can still be followed by a background wake-up, so it
     leaves the count in place while the option is on.
-    A synchronous `Stop` can still continue the session with
-    `additionalContext` outside these counts, even after departure or
-    when the plugin ignores a block from that same hook at the limit.
+    Synchronous `Stop` context is discarded at the continuation limit.
     Text over a wake limit waits like other background context. A different
     hook can still wake the model with that text.
 - The output of background hooks is not used on V1. Use a synchronous hook when

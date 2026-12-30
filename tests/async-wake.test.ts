@@ -619,7 +619,7 @@ describe("allowAsyncWake", () => {
       await call("experimental.idle", {});
       expect(fake.synthetic).toEqual([woken]);
       expect(logged()).toContain(
-        "No consecutive Stop continuations left. Ignoring the Stop hook's block to avoid a loop."
+        "No consecutive Stop continuations left. Ignoring the Stop hook's continuation to avoid a loop."
       );
     }
   );
@@ -835,7 +835,7 @@ describe("allowAsyncWake", () => {
       await call("experimental.idle", {});
       expect(fake.synthetic).toEqual([]);
       expect(logged()).toContain(
-        "No Stop continuations left for this user turn. Ignoring the Stop hook's block to avoid a loop."
+        "No Stop continuations left for this user turn. Ignoring the Stop hook's continuation to avoid a loop."
       );
       await emit("session.execution.succeeded", { sessionID: "ses" });
       await tool();
@@ -1382,7 +1382,7 @@ describe("allowAsyncWake", () => {
   });
 
   test(
-    "a late Stop result waits after a move and a matching prompt resets both budgets on return",
+    "a move parks a background Stop result and refuses a late synchronous continuation",
     async () => {
       const { wait, release } = await commandGate();
       const waiting = join(await tempDir("och-wake-"), "waiting");
@@ -1406,9 +1406,11 @@ describe("allowAsyncWake", () => {
 
       await release();
       await old;
-      await until(() => from.fake.synthetic.length === 2);
-      expect(from.fake.synthetic).toContainEqual(parked);
-      expect(from.fake.synthetic).toContainEqual({ sessionID: "ses", text: "keep going" });
+      await until(() => from.fake.synthetic.length > 0);
+      expect(from.fake.synthetic).toEqual([parked]);
+      expect(logged()).toContain(
+        "No Stop continuations left for this user turn. Ignoring the Stop hook's continuation to avoid a loop."
+      );
       await to.call("context", { system: [] });
       await to.emit("session.execution.succeeded", { sessionID: "ses" });
       for (const copy of [to, from]) {
@@ -1418,8 +1420,8 @@ describe("allowAsyncWake", () => {
         "not allowed"
       );
       await from.turn();
-      await until(() => from.fake.synthetic.length === 3);
-      expect(from.fake.synthetic.at(-1)).toEqual(woken);
+      await until(() => from.fake.synthetic.length > 1);
+      expect(from.fake.synthetic).toEqual([parked, woken]);
     },
     MANY_HOOKS
   );
@@ -1526,16 +1528,16 @@ describe("allowAsyncWake", () => {
     MANY_HOOKS
   );
 
-  test("a capped blocking Stop still delivers its additional context", async () => {
+  test("a capped blocking Stop cannot continue with its additional context", async () => {
     const mixed = `echo '{"decision":"block","reason":"retry","hookSpecificOutput":{"hookEventName":"Stop","additionalContext":"check tests"}}'`;
     const { fake, turn } = await start("Stop", mixed, {
       hook: { asyncRewake: false },
       options: { maxStopContinuations: 0 },
     });
     await turn();
-    expect(fake.synthetic).toEqual([{ sessionID: "ses", text: "check tests" }]);
+    expect(fake.synthetic).toEqual([]);
     expect(logged()).toContain(
-      "No consecutive Stop continuations left. Ignoring the Stop hook's block to avoid a loop."
+      "No consecutive Stop continuations left. Ignoring the Stop hook's continuation to avoid a loop."
     );
   });
 });
