@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.12.0
+
+Contribution from @aaron13100 (#48). Opt-in `allowAsyncWake` lets eligible
+`asyncRewake` hooks start a turn on OpenCode 2; read "Behaviour changes"
+before upgrading.
 
 - On V2, `allowAsyncWake` (off by default) lets an `asyncRewake` hook that
   exits with code 2 start a turn after a completed turn (#44). The model sees
